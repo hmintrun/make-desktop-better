@@ -372,6 +372,9 @@ function tickEdgeWatcher(): void {
         islandPeeked = true;
         edgeHoverSince = null;
         peekLeaveSince = null;
+        if (islandWindow && !islandWindow.isDestroyed()) {
+          islandWindow.setIgnoreMouseEvents(false);
+        }
         broadcastIslandAutoHide();
         syncAudioStreamState();
       }
@@ -898,6 +901,28 @@ function syncDockWindowLifecycle(): void {
   syncDockEdgeWatcher();
 }
 
+function syncIslandWindowVisibility(): void {
+  if (isQuitting || !store || !islandWindow || islandWindow.isDestroyed()) return;
+  const cfg = store.getConfig();
+  const shouldShow =
+    cfg.eco.studioEnabled && (cfg.islandMode !== 'hidden' || islandExpanded);
+
+  if (shouldShow) {
+    if (!islandWindow.isVisible()) {
+      islandWindow.showInactive();
+      islandWindow.setAlwaysOnTop(true, 'screen-saver');
+      if (islandHwnd) {
+        bridge?.stripChrome(islandHwnd, true);
+      }
+    }
+  } else {
+    islandWindow.setIgnoreMouseEvents(true, { forward: true });
+    if (islandWindow.isVisible()) {
+      islandWindow.hide();
+    }
+  }
+}
+
 function openControlCenter(): void {
   const cfg = store?.getConfig();
   if (cfg && !cfg.eco.studioEnabled) {
@@ -908,7 +933,7 @@ function openControlCenter(): void {
     islandPeeked = false;
     syncEdgeWatcher();
     syncAudioStreamState();
-    islandWindow.showInactive();
+    syncIslandWindowVisibility();
     islandWindow.setAlwaysOnTop(true, 'screen-saver');
     islandWindow.setIgnoreMouseEvents(false);
     islandWindow.webContents.send('open-settings');
@@ -1153,13 +1178,7 @@ function syncStudioWindowsVisibility(studioEnabled: boolean): void {
         bridge?.pinDesktop(desktopHwnd);
       }
     }
-    if (islandWindow && !islandWindow.isDestroyed()) {
-      islandWindow.showInactive();
-      islandWindow.setAlwaysOnTop(true, 'screen-saver');
-      if (islandHwnd) {
-        bridge?.stripChrome(islandHwnd, true);
-      }
-    }
+    syncIslandWindowVisibility();
     positionWindowsForDisplay(getActiveDisplayInfo());
   } else {
     islandExpanded = false;
@@ -1231,9 +1250,15 @@ function handleApplyConfigSideEffects(prevConfig: AppConfig, updated: AppConfig)
   }
 
   if (currentCfg.islandMode !== prevConfig.islandMode) {
-    if (currentCfg.islandMode === 'always' || currentCfg.islandMode === 'hidden') {
+    if (currentCfg.islandMode === 'hidden') {
+      islandExpanded = false;
+      islandPeeked = false;
+      edgeHoverSince = null;
+      peekLeaveSince = null;
+    } else if (currentCfg.islandMode === 'always') {
       islandPeeked = false;
     }
+    syncIslandWindowVisibility();
     broadcastIslandAutoHide();
     syncEdgeWatcher();
     syncAudioStreamState();
@@ -1442,11 +1467,7 @@ function createWindows(activeDisplay: DisplayInfo, target: RendererTarget): void
   islandWindow.once('ready-to-show', () => {
     if (!islandWindow || islandWindow.isDestroyed()) return;
     islandHwnd = getWindowHwnd(islandWindow);
-    if (store.getConfig().eco.studioEnabled) {
-      islandWindow.showInactive();
-      islandWindow.setAlwaysOnTop(true, 'screen-saver');
-      bridge.stripChrome(islandHwnd, true);
-    }
+    syncIslandWindowVisibility();
     syncWorkspaceZones(getActiveDisplayInfo());
     syncEdgeWatcher();
   });
@@ -1725,6 +1746,7 @@ function registerIpcHandlers(): void {
       peekLeaveSince = null;
       broadcastIslandAutoHide();
     }
+    syncIslandWindowVisibility();
     syncEdgeWatcher();
     syncAudioStreamState();
   });

@@ -308,9 +308,33 @@ export const DynamicIsland = React.memo(function DynamicIsland({
   const collapseIsland = useCallback(() => {
     pointerInsideRef.current = false;
     draggingRef.current = false;
+    if (pulseTimerRef.current !== null) {
+      window.clearTimeout(pulseTimerRef.current);
+      pulseTimerRef.current = null;
+    }
+    setPulse(null);
     setExpanded(false);
     syncInteractive(false);
   }, [syncInteractive]);
+
+  // Immediately collapse & release mouse capture when user turns off Dynamic Island ('hidden')
+  const prevIslandModeRef = useRef(config.islandMode);
+  useEffect(() => {
+    if (config.islandMode !== prevIslandModeRef.current) {
+      const prev = prevIslandModeRef.current;
+      prevIslandModeRef.current = config.islandMode;
+      if (config.islandMode === 'hidden' && prev !== 'hidden') {
+        collapseIsland();
+      }
+    }
+  }, [config.islandMode, collapseIsland]);
+
+  // Immediately enable mouse capture when main process triggers top-edge peek
+  useEffect(() => {
+    if (edgePeeked && !isHidden) {
+      onHoverInteractive(true);
+    }
+  }, [edgePeeked, isHidden, onHoverInteractive]);
 
   useEffect(() => {
     syncInteractive();

@@ -6,6 +6,7 @@ import {
   Cable,
   ChevronUp,
   ExternalLink,
+  Settings,
   SlidersHorizontal,
   Sun,
   Volume1,
@@ -155,7 +156,7 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
       transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
       onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
-      className="liquid-dock-popover pointer-events-auto relative w-[292px] rounded-[22px] p-2.5 flex flex-col gap-2 select-none overflow-hidden"
+      className="liquid-dock-popover pointer-events-auto relative w-[316px] rounded-[22px] p-2.5 flex flex-col gap-2 select-none overflow-hidden"
       style={cardSurfaceStyle}
     >
       {/* Top Fresnel specular rim */}
@@ -455,14 +456,33 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
       )}
 
       {/* 4. Bottom Quick Action Row */}
-      <div className="relative z-10 grid grid-cols-3 gap-1.5">
+      <div className="relative z-10 grid grid-cols-4 gap-1.5">
+        <button
+          type="button"
+          title="Mở Cài đặt hệ thống Windows (Win+I)"
+          aria-label="Cài đặt Windows"
+          onClick={() => {
+            onSystemControl('openSettings');
+            onClose();
+          }}
+          className={`flex flex-col items-center justify-center h-[40px] px-1 rounded-[12px] border transition-all duration-150 cursor-pointer active:scale-95 ${actionBtnClass}`}
+        >
+          <span className="inline-flex items-center gap-1 text-[10px] font-semibold leading-tight">
+            <Settings className="w-3 h-3 text-sky-400 shrink-0" />
+            <span className="truncate">Cài đặt</span>
+          </span>
+          <span className={`text-[9px] font-medium leading-tight mt-0.5 ${mutedTextClass}`}>
+            Win+I
+          </span>
+        </button>
+
         <button
           type="button"
           onClick={() => {
             onSystemControl('openQuickSettings');
             onClose();
           }}
-          className={`flex flex-col items-center justify-center h-[40px] px-1.5 rounded-[12px] border transition-all duration-150 cursor-pointer active:scale-95 ${actionBtnClass}`}
+          className={`flex flex-col items-center justify-center h-[40px] px-1 rounded-[12px] border transition-all duration-150 cursor-pointer active:scale-95 ${actionBtnClass}`}
         >
           <span className="inline-flex items-center gap-1 text-[10px] font-semibold leading-tight">
             <SlidersHorizontal className="w-3 h-3 text-sky-500 shrink-0" />
@@ -479,7 +499,7 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
             onSystemControl('openNotifications');
             onClose();
           }}
-          className={`flex flex-col items-center justify-center h-[40px] px-1.5 rounded-[12px] border transition-all duration-150 cursor-pointer active:scale-95 ${actionBtnClass}`}
+          className={`flex flex-col items-center justify-center h-[40px] px-1 rounded-[12px] border transition-all duration-150 cursor-pointer active:scale-95 ${actionBtnClass}`}
         >
           <span className="inline-flex items-center gap-1 text-[10px] font-semibold leading-tight">
             <Bell className="w-3 h-3 text-indigo-400 shrink-0" />
@@ -497,7 +517,7 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
             onSystemControl('peekTaskbar', 8000);
             onClose();
           }}
-          className={`flex flex-col items-center justify-center h-[40px] px-1.5 rounded-[12px] border transition-all duration-150 cursor-pointer active:scale-95 ${actionBtnClass}`}
+          className={`flex flex-col items-center justify-center h-[40px] px-1 rounded-[12px] border transition-all duration-150 cursor-pointer active:scale-95 ${actionBtnClass}`}
         >
           <span className="inline-flex items-center gap-1 text-[10px] font-semibold leading-tight">
             <ChevronUp className="w-3 h-3 text-emerald-500 shrink-0" />

@@ -3,6 +3,7 @@ import {
   Check,
   Clock,
   Code2,
+  ExternalLink,
   Eye,
   EyeOff,
   Feather,
@@ -18,6 +19,7 @@ import {
   Power,
   RotateCcw,
   Search,
+  Settings,
   SlidersHorizontal,
   Sparkles,
   Target,
@@ -151,7 +153,7 @@ const ISLAND_MODE_OPTIONS: { id: IslandMode; label: string; hint: string }[] = [
   {
     id: 'hidden',
     label: 'Ẩn',
-    hint: 'Đã ẩn Dynamic Island • Bấm icon khay hệ thống để mở lại',
+    hint: 'Đã tắt Dynamic Island • Mở lại từ nút Control Center trên Dock hoặc khay hệ thống',
   },
 ];
 
@@ -531,6 +533,33 @@ export const ControlCenter = React.memo(function ControlCenter({
                   Ctrl+Alt+D
                 </span>
                 <ToggleSwitch checked={studioActive} isLight={isLight} />
+              </div>
+            </button>
+
+            {/* Quick Dynamic Island Master Toggle */}
+            <button
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={() =>
+                onUpdateConfig({
+                  islandMode: config.islandMode === 'hidden' ? 'smart' : 'hidden',
+                })
+              }
+              className={`w-full rounded-2xl border ${pad} ${cardBg} flex items-center justify-between gap-2 cursor-pointer transition-colors`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <PanelTop
+                  className={`w-3.5 h-3.5 flex-shrink-0 ${
+                    config.islandMode !== 'hidden' ? 'text-violet-400' : 'text-slate-400'
+                  }`}
+                />
+                <span className="font-semibold truncate">Bật / Tắt Dynamic Island</span>
+              </div>
+              <div className="flex items-center gap-1.5 flex-shrink-0">
+                <span className={`text-[10px] font-medium ${mutedText}`}>
+                  {config.islandMode === 'hidden' ? 'Đang tắt' : 'Đang bật'}
+                </span>
+                <ToggleSwitch checked={config.islandMode !== 'hidden'} isLight={isLight} />
               </div>
             </button>
 
@@ -1172,13 +1201,46 @@ export const ControlCenter = React.memo(function ControlCenter({
               </div>
             </div>
 
+            {/* Windows 11 System Settings Direct Shortcut */}
+            <button
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={() => {
+                if (window.liquidAPI?.systemControl) {
+                  window.liquidAPI.systemControl('openSettings');
+                }
+              }}
+              className={`w-full rounded-2xl border ${pad} ${cardBg} flex items-center justify-between gap-2 cursor-pointer transition-colors hover:opacity-95`}
+            >
+              <span className="font-semibold flex items-center gap-1.5">
+                <Settings className="w-3.5 h-3.5 text-sky-400" />
+                Mở Cài đặt hệ thống Windows
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className={`px-1.5 py-0.5 rounded-md border text-[9.5px] font-mono ${kbdBadge}`}>
+                  Win+I
+                </span>
+                <ExternalLink className={`w-3 h-3 ${mutedText}`} />
+              </span>
+            </button>
+
             {/* Dynamic Island Mode */}
             <div className={`rounded-2xl border ${pad} ${cardBg} space-y-1.5`}>
               <div className="flex items-center justify-between gap-1.5">
-                <span className="font-semibold flex items-center gap-1.5 flex-shrink-0">
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={() =>
+                    onUpdateConfig({
+                      islandMode: config.islandMode === 'hidden' ? 'smart' : 'hidden',
+                    })
+                  }
+                  className="font-semibold flex items-center gap-1.5 flex-shrink-0 cursor-pointer"
+                >
                   <PanelTop className="w-3.5 h-3.5 text-violet-500" />
-                  Dynamic Island
-                </span>
+                  <span>Dynamic Island</span>
+                  <ToggleSwitch checked={config.islandMode !== 'hidden'} isLight={isLight} />
+                </button>
                 <div className="flex items-center gap-1 flex-wrap justify-end">
                   {ISLAND_MODE_OPTIONS.map((opt) => {
                     const active = (config.islandMode ?? 'smart') === opt.id;

@@ -239,10 +239,24 @@ export function IslandView() {
       }),
       api.onWallpaper((wp) => setWallpaper(wp)),
       api.onPomodoro((p) => setPomodoro(p)),
-      api.onOpenSettings(() => setForceOpenSettingsSignal((n) => n + 1)),
+      api.onOpenSettings(() => {
+        lastInteractiveRef.current = true;
+        api.setIgnoreMouse('island', false);
+        setForceOpenSettingsSignal((n) => n + 1);
+      }),
     ];
     if (api.onIslandAutoHide) {
-      unsubs.push(api.onIslandAutoHide((state) => setIslandAutoHide(state)));
+      unsubs.push(
+        api.onIslandAutoHide((state) => {
+          if (state.peeked) {
+            lastInteractiveRef.current = true;
+            api.setIgnoreMouse('island', false);
+          } else if (state.obstructed) {
+            lastInteractiveRef.current = false;
+          }
+          setIslandAutoHide(state);
+        }),
+      );
     }
     if (api.onRuntime) {
       unsubs.push(api.onRuntime((state) => setRuntime(state)));
@@ -364,7 +378,7 @@ export function IslandView() {
 
   const handleHoverInteractive = useCallback((active: boolean) => {
     if (!window.liquidAPI) return;
-    if (lastInteractiveRef.current !== active) {
+    if (active || lastInteractiveRef.current !== active) {
       lastInteractiveRef.current = active;
       window.liquidAPI.setIgnoreMouse('island', !active);
     }

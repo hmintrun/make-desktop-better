@@ -598,7 +598,7 @@ export function DockView({ previewMode = false }: DockViewProps) {
   const handleHoverInteractive = useCallback(
     (active: boolean) => {
       if (!isElectron || !window.liquidAPI) return;
-      if (lastInteractiveRef.current !== active) {
+      if (active || lastInteractiveRef.current !== active) {
         lastInteractiveRef.current = active;
         window.liquidAPI.setIgnoreMouse('dock', !active);
       }
@@ -840,6 +840,11 @@ export function DockView({ previewMode = false }: DockViewProps) {
           kind: 'taskbar',
           title: 'Đã hiện tạm Taskbar Windows (8 giây)',
           subtitle: 'Nhấp icon Unikey / Zalo ở khay hệ thống',
+        },
+        openSettings: {
+          kind: 'info',
+          title: 'Mở Cài đặt Windows (Win+I)',
+          subtitle: 'ms-settings:',
         },
         openWifi: {
           kind: 'info',

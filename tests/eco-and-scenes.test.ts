@@ -23,6 +23,7 @@ import { resolveCuratedAppKey } from '../src/components/dock/SquircleAppIcon';
 import { SystemTrayPopover } from '../src/components/dock/SystemTrayPopover';
 import { LiquidGlassDock } from '../src/components/dock/LiquidGlassDock';
 import { DynamicIsland } from '../src/components/island/DynamicIsland';
+import { IslandView } from '../src/views/IslandView';
 import { ClockWeatherWidget } from '../src/components/widgets/ClockWeatherWidget';
 import { createDemoBundle } from '../src/views/DesktopView';
 import type {
@@ -496,7 +497,7 @@ describe('Curated Squircle App Icon Resolver (resolveCuratedAppKey)', () => {
     ).toBe('notion');
 
     expect(resolveCuratedAppKey({ name: 'Start', iconKey: 'start' })).toBe('start');
-    expect(resolveCuratedAppKey({ processName: 'SystemSettings' })).toBe('start');
+    expect(resolveCuratedAppKey({ processName: 'SystemSettings' })).toBe('settings');
     expect(
       resolveCuratedAppKey({
         name: 'Antigravity IDE',
@@ -1619,5 +1620,175 @@ describe('LiquidGlassDock Multi-Window Switcher, Matching Isolation, Auto-Shrink
       'Figma',
       'Antigravity',
     ]);
+  });
+
+  it('collapses Dynamic Island immediately when user selects "Ẩn", keeps setIgnoreMouse synced across open-settings/peek, and exposes Windows Settings from Dock SystemTrayPopover', async () => {
+    const demo = createDemoBundle(1920, 1080);
+    const onExpandedChange = vi.fn();
+    const onHoverInteractive = vi.fn();
+    let currentConfig = {
+      ...demo.config,
+      islandMode: 'smart' as typeof demo.config.islandMode,
+    };
+
+    const HarnessWithSignal = ({ sig }: { sig: number }) => {
+      const [cfg, setCfg] = React.useState(currentConfig);
+      return React.createElement(DynamicIsland, {
+        media: demo.media,
+        telemetry: demo.telemetry,
+        audio: demo.audio,
+        pomodoro: demo.pomodoro,
+        config: cfg,
+        displays: demo.displays,
+        activeDisplay: demo.activeDisplay,
+        theme: 'dark',
+        ambientColor: null,
+        obstructed: false,
+        edgePeeked: false,
+        forceOpenSettingsSignal: sig,
+        runtime: demo.runtime,
+        onMediaAction: vi.fn(),
+        onSetVolume: vi.fn(),
+        onUpdatePomodoro: vi.fn(),
+        onUpdateConfig: (patch) => {
+          currentConfig = { ...cfg, ...patch };
+          setCfg(currentConfig);
+        },
+        onSwitchMonitor: vi.fn(),
+        onResetLayout: vi.fn(),
+        onSearchCity: async () => [],
+        onSelectCity: vi.fn(),
+        onToggleWidget: vi.fn(),
+        onHoverInteractive,
+        onExpandedChange,
+      });
+    };
+
+    const islandRender = render(React.createElement(HarnessWithSignal, { sig: 0 }));
+    islandRender.rerender(React.createElement(HarnessWithSignal, { sig: 1 }));
+
+    // Navigate to Control Center -> Hệ thống tab
+    const heThongBtn = Array.from(islandRender.container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Hệ thống'),
+    );
+    expect(heThongBtn).toBeTruthy();
+    fireEvent.click(heThongBtn!);
+
+    // Click "Ẩn" to turn off Dynamic Island -> must immediately collapse & hide Dynamic Island
+    const hideBtn = Array.from(islandRender.container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Ẩn',
+    );
+    expect(hideBtn).toBeTruthy();
+    fireEvent.click(hideBtn!);
+
+    expect(currentConfig.islandMode).toBe('hidden');
+    expect(onExpandedChange).toHaveBeenLastCalledWith(false);
+    expect(onHoverInteractive).toHaveBeenLastCalledWith(false);
+
+    // Dock SystemTrayPopover must expose a 1-click Windows Settings ('openSettings') button
+    const onSystemControl = vi.fn();
+    const dockRender = render(
+      React.createElement(LiquidGlassDock, {
+        config: demo.config,
+        dockApps: { pinned: [], running: [] },
+        runtime: demo.runtime,
+        theme: 'dark',
+        visibilityState: 'visible',
+        monitorSize: { width: 1920, height: 1080 },
+        onDockAction: vi.fn(),
+        onUpdateDockConfig: vi.fn(),
+        onToggleEco: vi.fn(),
+        onPickApp: vi.fn(),
+        onOpenControlCenter: vi.fn(),
+        onSystemControl,
+        onHoverInteractive: vi.fn(),
+      }),
+    );
+
+    const statusPill = dockRender.container.querySelector('[data-dock-status-pill="true"]')!;
+    fireEvent.click(statusPill);
+
+    const winSettingsBtn = screen.getByRole('button', { name: /Cài đặt Windows/i });
+    fireEvent.click(winSettingsBtn);
+    expect(onSystemControl).toHaveBeenCalledWith('openSettings', undefined);
+
+    // IslandView must never suppress setIgnoreMouse('island', false) behind a stale ref when open-settings fires
+    let openSettingsCb: (() => void) | null = null;
+    const setIgnoreMouse = vi.fn();
+    (window as unknown as { liquidAPI?: unknown }).liquidAPI = {
+      getInitialState: async () => ({
+        config: demo.config,
+        displays: demo.displays,
+        activeDisplay: demo.activeDisplay,
+        wallpaper: demo.wallpaper,
+        media: demo.media,
+        telemetry: demo.telemetry,
+        audio: demo.audio,
+        weather: demo.weather,
+        pomodoro: demo.pomodoro,
+        islandAutoHide: { obstructed: true, peeked: false },
+        runtime: demo.runtime,
+        dockApps: { pinned: [], running: [] },
+        systemStatus: null,
+      }),
+      onMedia: () => () => {},
+      onTelemetry: () => () => {},
+      onAudioSpectrum: () => () => {},
+      onProcesses: () => () => {},
+      onConfig: () => () => {},
+      onDisplays: () => () => {},
+      onWallpaper: () => () => {},
+      onWeather: () => () => {},
+      onPomodoro: () => () => {},
+      onIslandAutoHide: () => () => {},
+      onRuntime: () => () => {},
+      onDockApps: () => () => {},
+      onToast: () => () => {},
+      onOpenSettings: (cb: () => void) => {
+        openSettingsCb = cb;
+        return () => {};
+      },
+      setIgnoreMouse,
+      setIslandExpanded: vi.fn(),
+      updateConfig: async () => demo.config,
+      updateWidgetPosition: async () => demo.config,
+      resetLayout: async () => demo.config,
+      applyScene: async () => demo.config,
+      mediaAction: vi.fn(),
+      setVolume: vi.fn(),
+      requestProcesses: vi.fn(),
+      dockAction: vi.fn(),
+      pickDockApp: async () => null,
+      requestDockApps: vi.fn(),
+      restoreTaskbar: async () => {},
+      toggleStudio: async () => true,
+      toggleEco: async () => 'balanced' as const,
+      switchMonitor: async () => {},
+      searchCity: async () => [],
+      selectCity: async () => {},
+      refreshWeather: async () => {},
+      updatePomodoro: vi.fn(),
+      openSpotify: vi.fn(),
+      openExternal: vi.fn(),
+    };
+
+    try {
+      await act(async () => {
+        render(React.createElement(IslandView));
+      });
+      setIgnoreMouse.mockClear();
+      act(() => {
+        openSettingsCb?.();
+      });
+      expect(setIgnoreMouse).toHaveBeenCalledWith('island', false);
+      // Calling openSettingsCb again (even when lastInteractiveRef was already true!) must STILL re-assert setIgnoreMouse('island', false)
+      setIgnoreMouse.mockClear();
+      act(() => {
+        openSettingsCb?.();
+      });
+      expect(setIgnoreMouse).toHaveBeenCalledWith('island', false);
+    } finally {
+      delete (window as unknown as { liquidAPI?: unknown }).liquidAPI;
+    }
   });
 });

@@ -393,20 +393,41 @@ namespace LiquidBridge
                 return;
             }
 
+            if (string.Equals(normalized, "openSettings", StringComparison.OrdinalIgnoreCase))
+            {
+                TryStartUri("ms-settings:");
+                return;
+            }
+
             if (string.Equals(normalized, "openQuickSettings", StringComparison.OrdinalIgnoreCase))
             {
+                if (taskbar != null && taskbar.IsTaskbarHidden)
+                {
+                    taskbar.PeekTaskbar(8000);
+                    Thread.Sleep(60);
+                }
                 SendWinShortcut(VK_A);
                 return;
             }
 
             if (string.Equals(normalized, "openNotifications", StringComparison.OrdinalIgnoreCase))
             {
+                if (taskbar != null && taskbar.IsTaskbarHidden)
+                {
+                    taskbar.PeekTaskbar(8000);
+                    Thread.Sleep(60);
+                }
                 SendWinShortcut(VK_N);
                 return;
             }
 
             if (string.Equals(normalized, "openWifi", StringComparison.OrdinalIgnoreCase))
             {
+                if (taskbar != null && taskbar.IsTaskbarHidden)
+                {
+                    TryStartUri("ms-settings:network-wifi");
+                    return;
+                }
                 if (!TryStartUri("ms-availablenetworks:"))
                 {
                     TryStartUri("ms-settings:network-wifi");

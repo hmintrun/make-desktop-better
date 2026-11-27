@@ -131,6 +131,17 @@ namespace LiquidBridge
             _originalSearchMode = ReadRegDword(RegistryPathSearch, ValueSearchboxMode);
         }
 
+        public bool IsTaskbarHidden
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _trayHidden && !_peekActive;
+                }
+            }
+        }
+
         public void Configure(bool autoHide, string style, bool centerAlign, bool compactSearch)
         {
             if (_disposed)

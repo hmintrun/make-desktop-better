@@ -17,6 +17,7 @@ export type TaskbarStyle = 'default' | 'clear' | 'acrylic' | 'blur';
 export type PomodoroPhase = 'focus' | 'shortBreak' | 'longBreak';
 export type SystemControlAction =
   | 'setBrightness'
+  | 'openSettings'
   | 'openQuickSettings'
   | 'openWifi'
   | 'openBluetooth'

@@ -1635,6 +1635,32 @@ namespace LiquidBridge
                     return;
                 }
 
+                bool isSystemSettings =
+                    string.Equals(trimmedPath, "ms-settings:", StringComparison.OrdinalIgnoreCase) ||
+                    trimmedPath.StartsWith("ms-settings:", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(trimmedPath, "systemsettings", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(trimmedPath, "systemsettings.exe", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(fileName, "SystemSettings.exe", StringComparison.OrdinalIgnoreCase) ||
+                    (trimmedPath.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) &&
+                     (string.Equals(fileStem, "Settings", StringComparison.OrdinalIgnoreCase) ||
+                      string.Equals(fileStem, "Cài đặt", StringComparison.OrdinalIgnoreCase)));
+
+                if (isSystemSettings)
+                {
+                    ProcessStartInfo setPsi = new ProcessStartInfo();
+                    setPsi.FileName = trimmedPath.StartsWith("ms-settings:", StringComparison.OrdinalIgnoreCase)
+                        ? trimmedPath
+                        : "ms-settings:";
+                    setPsi.UseShellExecute = true;
+                    Process.Start(setPsi);
+
+                    if (_trackingEnabled)
+                    {
+                        _wakeEvent.Set();
+                    }
+                    return;
+                }
+
                 bool isExplorer =
                     string.Equals(trimmedPath, "explorer", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(trimmedPath, "explorer.exe", StringComparison.OrdinalIgnoreCase) ||

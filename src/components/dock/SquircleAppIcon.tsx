@@ -12,6 +12,7 @@ export type CuratedAppKey =
   | 'antigravity-ide'
   | 'terminal'
   | 'notion'
+  | 'settings'
   | 'start';
 
 export interface SquircleAppIconProps {
@@ -91,6 +92,11 @@ const CURATED_BRANDS: Record<CuratedAppKey, CuratedBrandSpec> = {
     colorBg: 'linear-gradient(145deg, #FFFFFF 0%, #F1F5F9 60%, #E2E8F0 100%)',
     darkColorBg: 'linear-gradient(145deg, #27272A 0%, #18181B 65%, #09090B 100%)',
   },
+  settings: {
+    key: 'settings',
+    accent: '#60A5FA',
+    colorBg: 'linear-gradient(145deg, #1E293B 0%, #334155 52%, #0F172A 100%)',
+  },
   start: {
     key: 'start',
     accent: '#38BDF8',
@@ -137,7 +143,7 @@ export function resolveCuratedAppKey(input: {
     }
     if (explicit === 'vscode') return 'code';
     if (explicit === 'edge') return 'msedge';
-    if (explicit === 'settings') return 'start';
+    if (explicit === 'systemsettings') return 'settings';
   }
 
   const nameLower = (input.name ?? '').trim().toLowerCase();
@@ -257,9 +263,18 @@ export function resolveCuratedAppKey(input: {
 
   if (
     procStem === 'systemsettings' ||
+    pathStem === 'systemsettings' ||
+    nameLower === 'settings' ||
+    nameLower === 'windows settings' ||
+    nameLower === 'cài đặt' ||
+    pathLower.startsWith('ms-settings:')
+  ) {
+    return 'settings';
+  }
+
+  if (
     nameLower === 'start' ||
     nameLower === 'windows start' ||
-    nameLower === 'settings' ||
     combined.includes('startmenuexperiencehost')
   ) {
     return 'start';
@@ -681,6 +696,34 @@ function CuratedVectorEmblem({ appKey, crystal, bloom, theme, accent, uid }: Emb
             strokeLinecap="round"
             strokeLinejoin="round"
           />
+        </svg>
+      );
+    }
+
+    case 'settings': {
+      const gearColor = crystal ? monoPrimary : '#E2E8F0';
+      const hubFill = crystal ? monoSoft : '#38BDF8';
+      return (
+        <svg viewBox="0 0 36 36" className="w-[70%] h-[70%] drop-shadow-sm" aria-hidden="true">
+          <g stroke={gearColor} strokeWidth="2.8" strokeLinecap="round">
+            <line x1="18" y1="5.2" x2="18" y2="8.8" />
+            <line x1="18" y1="27.2" x2="18" y2="30.8" />
+            <line x1="5.2" y1="18" x2="8.8" y2="18" />
+            <line x1="27.2" y1="18" x2="30.8" y2="18" />
+            <line x1="9" y1="9" x2="11.5" y2="11.5" />
+            <line x1="24.5" y1="24.5" x2="27" y2="27" />
+            <line x1="27" y1="9" x2="24.5" y2="11.5" />
+            <line x1="11.5" y1="24.5" x2="9" y2="27" />
+          </g>
+          <circle
+            cx="18"
+            cy="18"
+            r="8.4"
+            fill={crystal ? 'none' : 'rgba(15,23,42,0.72)'}
+            stroke={gearColor}
+            strokeWidth="2.8"
+          />
+          <circle cx="18" cy="18" r="3.6" fill={hubFill} />
         </svg>
       );
     }
