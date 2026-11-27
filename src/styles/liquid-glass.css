@@ -1,0 +1,362 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: light dark;
+    --lg-font-sans: "SF Pro Display", "SF Pro Text", "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+
+  html,
+  body,
+  #root {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    border: none;
+    outline: none;
+    overflow: hidden;
+    font-family: var(--lg-font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    user-select: none;
+  }
+}
+
+@layer components {
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Adaptive Liquid Glass ink & optical surface tokens */
+  .liquid-theme-light,
+  [data-theme="light"] {
+    --lg-ink-primary: #0F172A;
+    --lg-ink-secondary: rgba(15, 23, 42, 0.74);
+    --lg-ink-muted: rgba(15, 23, 42, 0.56);
+    --lg-surface-border: rgba(255, 255, 255, 0.72);
+    --lg-surface-inner-top: rgba(255, 255, 255, 0.88);
+    --lg-surface-inner-bottom: rgba(15, 23, 42, 0.08);
+    --lg-pill-bg: rgba(255, 255, 255, 0.52);
+    --lg-pill-bg-hover: rgba(255, 255, 255, 0.74);
+    --lg-pill-border: rgba(15, 23, 42, 0.10);
+    --lg-track-bg: rgba(15, 23, 42, 0.11);
+    --lg-shadow: 0 12px 28px -10px rgba(15, 23, 42, 0.16), 0 3px 10px rgba(15, 23, 42, 0.06);
+    color: var(--lg-ink-primary);
+  }
+
+  .liquid-theme-dark,
+  [data-theme="dark"] {
+    --lg-ink-primary: #F8FAFC;
+    --lg-ink-secondary: rgba(248, 250, 252, 0.76);
+    --lg-ink-muted: rgba(248, 250, 252, 0.54);
+    --lg-surface-border: rgba(255, 255, 255, 0.18);
+    --lg-surface-inner-top: rgba(255, 255, 255, 0.30);
+    --lg-surface-inner-bottom: rgba(0, 0, 0, 0.36);
+    --lg-pill-bg: rgba(255, 255, 255, 0.12);
+    --lg-pill-bg-hover: rgba(255, 255, 255, 0.20);
+    --lg-pill-border: rgba(255, 255, 255, 0.16);
+    --lg-track-bg: rgba(255, 255, 255, 0.16);
+    --lg-shadow: 0 12px 28px -10px rgba(0, 0, 0, 0.48), 0 4px 12px rgba(0, 0, 0, 0.24);
+    color: var(--lg-ink-primary);
+  }
+
+  .liquid-glass-surface {
+    position: relative;
+    overflow: hidden;
+    isolation: isolate;
+    box-shadow: var(--lg-shadow);
+    transition: box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1), border-color 220ms ease;
+  }
+
+  .liquid-glass-card {
+    border-radius: 26px;
+  }
+
+  .liquid-glass-pill {
+    border-radius: 9999px;
+  }
+
+  /* Specular sheen tracking pointer --mx / --my (no mix-blend-mode readback) */
+  .liquid-glass-sheen {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    opacity: 0;
+    transition: opacity 220ms ease;
+    background: radial-gradient(
+      220px circle at var(--mx, 50%) var(--my, 20%),
+      rgba(255, 255, 255, 0.22) 0%,
+      rgba(255, 255, 255, 0.06) 40%,
+      transparent 72%
+    );
+  }
+
+  .liquid-glass-surface:hover .liquid-glass-sheen {
+    opacity: 1;
+  }
+
+  /* Fresnel crystal bevel rim */
+  .liquid-glass-rim {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    border: 1px solid var(--lg-surface-border);
+    box-shadow:
+      inset 0 1px 0.5px var(--lg-surface-inner-top),
+      inset 0 -1px 1px var(--lg-surface-inner-bottom),
+      inset 1px 0 0 rgba(255, 255, 255, 0.18);
+  }
+
+  /* Ultra-slim translucent scrollbars */
+  .liquid-scroll::-webkit-scrollbar {
+    width: 4px;
+    height: 4px;
+  }
+
+  .liquid-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .liquid-scroll::-webkit-scrollbar-thumb {
+    background: var(--lg-track-bg);
+    border-radius: 9999px;
+  }
+}
+
+@keyframes liquid-spin-slow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-vinyl-spin {
+  animation: liquid-spin-slow 14s linear infinite;
+}
+
+@keyframes liquid-marquee {
+  0%,
+  15% {
+    transform: translateX(0%);
+  }
+  75%,
+  90% {
+    transform: translateX(-35%);
+  }
+  100% {
+    transform: translateX(0%);
+  }
+}
+
+.animate-liquid-marquee {
+  animation: liquid-marquee 11s ease-in-out infinite;
+}
+
+@layer utilities {
+  /* Hero Clock editorial typography presets */
+  .font-hero-liquid {
+    font-family: "SF Pro Display", "SF Pro Rounded", "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.045em;
+    font-weight: 300;
+  }
+
+  .font-hero-editorial {
+    font-family: "New York", "Iowan Old Style", "Palatino Linotype", "Georgia", "Cambria", "Times New Roman", serif;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.025em;
+    font-weight: 500;
+  }
+
+  .font-hero-mono {
+    font-family: "SF Mono", "JetBrains Mono", "Cascadia Code", "Cascadia Mono", "Consolas", ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.035em;
+    font-weight: 400;
+  }
+}
+
+@layer components {
+  /* Apple iOS 26 / macOS Tahoe Liquid Glass Dock capsule */
+  .liquid-dock-capsule {
+    border-radius: 24px;
+    box-shadow:
+      var(--lg-shadow),
+      0 18px 42px -14px rgba(15, 23, 42, 0.28);
+  }
+
+  .liquid-theme-dark .liquid-dock-capsule,
+  [data-theme="dark"] .liquid-dock-capsule {
+    box-shadow:
+      var(--lg-shadow),
+      0 20px 46px -12px rgba(0, 0, 0, 0.62);
+  }
+
+  /* Uniform Apple iOS 26 / macOS Liquid Glass Squircle app icon shell */
+  .liquid-squircle {
+    position: relative;
+    border-radius: 26%;
+    isolation: isolate;
+    overflow: hidden;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transform: translateZ(0);
+    transition:
+      box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 200ms ease,
+      background 220ms ease,
+      filter 200ms ease;
+  }
+
+  .liquid-squircle-color {
+    border: 1px solid rgba(255, 255, 255, 0.36);
+    box-shadow:
+      0 6px 14px -4px rgba(15, 23, 42, 0.34),
+      0 2px 5px rgba(15, 23, 42, 0.16),
+      inset 0 1px 0.75px rgba(255, 255, 255, 0.58),
+      inset 0 -1px 1px rgba(0, 0, 0, 0.24);
+  }
+
+  .liquid-squircle-color:hover,
+  .liquid-squircle-color[data-hovered="true"] {
+    border-color: rgba(255, 255, 255, 0.6);
+    box-shadow:
+      0 10px 20px -4px rgba(15, 23, 42, 0.42),
+      0 3px 8px rgba(15, 23, 42, 0.22),
+      inset 0 1px 1px rgba(255, 255, 255, 0.78),
+      inset 0 -1px 1px rgba(0, 0, 0, 0.22);
+  }
+
+  /* Apple iOS 26 Clear / Tinted Crystal monochrome icon tile */
+  .liquid-squircle-crystal {
+    border: 1px solid rgba(255, 255, 255, 0.68);
+    background: linear-gradient(
+      152deg,
+      rgba(255, 255, 255, 0.74) 0%,
+      rgba(241, 245, 249, 0.52) 56%,
+      rgba(226, 232, 240, 0.44) 100%
+    );
+    box-shadow:
+      0 6px 14px -5px rgba(15, 23, 42, 0.18),
+      0 2px 4px rgba(15, 23, 42, 0.08),
+      inset 0 1px 0.75px rgba(255, 255, 255, 0.92),
+      inset 0 -1px 1px rgba(15, 23, 42, 0.09);
+  }
+
+  .liquid-squircle-crystal[data-theme="dark"] {
+    border-color: rgba(255, 255, 255, 0.26);
+    background: linear-gradient(
+      152deg,
+      rgba(255, 255, 255, 0.22) 0%,
+      rgba(226, 232, 240, 0.12) 55%,
+      rgba(15, 23, 42, 0.28) 100%
+    );
+    box-shadow:
+      0 7px 16px -5px rgba(0, 0, 0, 0.46),
+      0 2px 6px rgba(0, 0, 0, 0.24),
+      inset 0 1px 0.75px rgba(255, 255, 255, 0.42),
+      inset 0 -1px 1px rgba(0, 0, 0, 0.36);
+  }
+
+  .liquid-squircle-crystal[data-hovered="true"],
+  .liquid-squircle-crystal[data-active="true"] {
+    border-color: color-mix(in srgb, var(--squircle-accent, #38bdf8) 54%, rgba(255, 255, 255, 0.75));
+    box-shadow:
+      0 9px 18px -5px color-mix(in srgb, var(--squircle-accent, #38bdf8) 42%, rgba(15, 23, 42, 0.28)),
+      inset 0 1px 1px rgba(255, 255, 255, 0.86),
+      inset 0 0 12px color-mix(in srgb, var(--squircle-accent, #38bdf8) 26%, transparent);
+  }
+
+  /* Fresnel top specular reflection & diagonal glass sheen inside squircle icons */
+  .liquid-squircle-specular {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    background:
+      linear-gradient(
+        180deg,
+        rgba(255, 255, 255, 0.42) 0%,
+        rgba(255, 255, 255, 0.14) 26%,
+        rgba(255, 255, 255, 0) 52%
+      ),
+      radial-gradient(
+        90% 55% at 50% 0%,
+        rgba(255, 255, 255, 0.34) 0%,
+        rgba(255, 255, 255, 0) 72%
+      );
+    opacity: 0.78;
+    transition: opacity 200ms ease;
+  }
+
+  .liquid-squircle[data-hovered="true"] .liquid-squircle-specular {
+    opacity: 1;
+  }
+
+  .liquid-squircle-crystal-img {
+    filter: grayscale(0.92) contrast(1.1) brightness(1.04);
+    opacity: 0.88;
+    transition: filter 220ms ease, opacity 220ms ease, transform 200ms ease;
+  }
+
+  .liquid-squircle-crystal[data-hovered="true"] .liquid-squircle-crystal-img,
+  .liquid-squircle-crystal[data-active="true"] .liquid-squircle-crystal-img {
+    filter: grayscale(0) contrast(1.04) brightness(1.02);
+    opacity: 1;
+  }
+
+  /* Smart Auto-Hide tucked frosted glass peek handle */
+  .liquid-dock-peek-handle {
+    width: 118px;
+    height: 3.5px;
+    border-radius: 9999px;
+    background: linear-gradient(
+      90deg,
+      rgba(255, 255, 255, 0.25) 0%,
+      rgba(255, 255, 255, 0.78) 50%,
+      rgba(255, 255, 255, 0.25) 100%
+    );
+    border: 0.5px solid rgba(15, 23, 42, 0.16);
+    box-shadow:
+      0 0 12px rgba(255, 255, 255, 0.45),
+      0 1px 4px rgba(15, 23, 42, 0.22);
+    transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
+  }
+
+  .liquid-dock-peek-handle[data-theme="dark"] {
+    background: linear-gradient(
+      90deg,
+      rgba(248, 250, 252, 0.16) 0%,
+      rgba(248, 250, 252, 0.68) 50%,
+      rgba(248, 250, 252, 0.16) 100%
+    );
+    border-color: rgba(255, 255, 255, 0.24);
+    box-shadow:
+      0 0 14px rgba(148, 163, 184, 0.36),
+      0 1px 6px rgba(0, 0, 0, 0.55);
+  }
+
+  /* Dock running indicator dots */
+  .liquid-dock-dot {
+    height: 3.5px;
+    border-radius: 9999px;
+    transition:
+      width 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 220ms ease,
+      box-shadow 220ms ease,
+      opacity 180ms ease;
+  }
+
+  /* Dock floating frosted glass tooltip & action bar */
+  .liquid-dock-popover {
+    backdrop-filter: blur(18px) saturate(160%);
+    -webkit-backdrop-filter: blur(18px) saturate(160%);
+  }
+}

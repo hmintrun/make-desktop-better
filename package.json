@@ -1,0 +1,42 @@
+{
+  "name": "liquid-desktop-studio",
+  "version": "2.2.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Apple Liquid Glass Desktop Studio, Living Atmosphere & Hybrid Dock for Windows 11",
+  "main": "dist-electron/main.js",
+  "scripts": {
+    "build:bridge": "powershell -ExecutionPolicy Bypass -File native/build-bridge.ps1",
+    "build:electron": "tsc -p tsconfig.electron.json",
+    "build:renderer": "vite build",
+    "build": "npm run build:bridge && npm run build:electron && npm run build:renderer",
+    "dev": "concurrently -k \"vite --port 5173\" \"wait-on http://localhost:5173 && npx tsc -p tsconfig.electron.json && electron .\"",
+    "start": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-studio.ps1",
+    "launch": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-studio.ps1 -Background",
+    "stop": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-studio.ps1 -StopOnly",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "framer-motion": "^12.4.7",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.9",
+    "@testing-library/react": "^16.2.0",
+    "@types/node": "^22.13.5",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "electron": "^38.8.6",
+    "jsdom": "^26.0.0",
+    "tailwindcss": "^4.0.9",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0",
+    "vitest": "^3.0.5",
+    "wait-on": "^8.0.3"
+  }
+}

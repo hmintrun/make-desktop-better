@@ -1,0 +1,1446 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import {
+  ArrowDown,
+  ArrowUp,
+  Battery,
+  BatteryCharging,
+  CheckCircle2,
+  Cpu,
+  ExternalLink,
+  Flame,
+  Layers,
+  Leaf,
+  Music2,
+  Pause,
+  Play,
+  RotateCcw,
+  Settings,
+  SkipBack,
+  SkipForward,
+  Sparkles,
+  Target,
+  Volume2,
+  VolumeX,
+  Wifi,
+  X,
+  Zap,
+} from 'lucide-react';
+import type {
+  AppConfig,
+  AudioSpectrumState,
+  CityResult,
+  DisplayInfo,
+  LayoutPreset,
+  MediaState,
+  PomodoroPhase,
+  PomodoroState,
+  ResolvedTheme,
+  SceneId,
+  TelemetryState,
+  ToastNotification,
+  WidgetId,
+  WorkspaceRuntimeState,
+} from '../../lib/types';
+import { formatBytesPerSec, formatTimeMmSs, interpolateMediaPosition } from '../../lib/formatters';
+import { resolveIslandVisibilityState } from '../../lib/layout-utils';
+import {
+  resetPomodoro,
+  switchPomodoroPhase,
+  togglePomodoroRunning,
+} from '../../lib/pomodoro';
+import { ControlCenter } from '../controls/ControlCenter';
+import {
+  AlbumArtwork,
+  AudioSpectrumCanvas,
+  MarqueeTitle,
+  parseAmbientRgb,
+  rgba,
+} from '../widgets/SpotifyWidget';
+import { shortenCpuName } from '../widgets/TelemetryWidget';
+
+export interface DynamicIslandProps {
+  media: MediaState | null;
+  telemetry: TelemetryState | null;
+  audio?: AudioSpectrumState | Pick<AudioSpectrumState, 'volume' | 'muted'> | null;
+  subscribeAudio?: (cb: (data: AudioSpectrumState) => void) => () => void;
+  pomodoro: PomodoroState;
+  config: AppConfig;
+  displays: DisplayInfo[];
+  activeDisplay: DisplayInfo | null;
+  theme: ResolvedTheme;
+  ambientColor: string | null;
+  obstructed?: boolean;
+  edgePeeked?: boolean;
+  forceOpenSettingsSignal: number;
+  runtime?: WorkspaceRuntimeState | null;
+  externalToast?: ToastNotification | null;
+  onMediaAction: (action: 'playPause' | 'next' | 'prev' | 'seek', positionSec?: number) => void;
+  onSetVolume: (level?: number, mute?: boolean) => void;
+  onUpdatePomodoro: (next: PomodoroState) => void;
+  onUpdateConfig: (patch: Partial<AppConfig>) => void;
+  onSwitchMonitor: (displayId: number) => void;
+  onResetLayout: (preset: LayoutPreset) => void;
+  onSearchCity: (query: string) => Promise<CityResult[]>;
+  onSelectCity: (city: { name: string; country: string; lat: number; lon: number }) => void;
+  onToggleWidget: (id: WidgetId) => void;
+  onApplyScene?: (scene: Exclude<SceneId, 'custom'>) => void;
+  onRestoreTaskbar?: () => void;
+  onToggleStudio?: () => void;
+  onToggleEco?: () => void;
+  onHoverInteractive: (active: boolean) => void;
+  onExpandedChange?: (expanded: boolean) => void;
+}
+
+type IslandTab = 'music' | 'system' | 'focus' | 'settings';
+
+type PulseKind =
+  | 'track'
+  | 'pomodoro'
+  | 'power'
+  | 'spike'
+  | 'scene'
+  | 'eco'
+  | 'studio'
+  | 'taskbar'
+  | 'info';
+
+interface PulseEvent {
+  id: number;
+  kind: PulseKind;
+  title: string;
+  subtitle: string;
+  tab: IslandTab;
+  peekOnTucked?: boolean;
+}
+
+const PHASE_LABELS: Record<PomodoroPhase, string> = {
+  focus: 'Tập trung',
+  shortBreak: 'Nghỉ ngắn',
+  longBreak: 'Nghỉ dài',
+};
+
+const SPRING = {
+  type: 'spring' as const,
+  stiffness: 440,
+  damping: 34,
+  mass: 0.8,
+};
+
+const MINI_BAR_INDICES = [1, 4, 7, 10, 13];
+
+/** 5 live mini audio bars updating DOM transform directly via subscribeAudio with zero React re-renders. */
+function MiniAudioBars({
+  bands,
+  subscribeAudio,
+  accentColor,
+  isLight,
+}: {
+  bands?: number[] | null;
+  subscribeAudio?: (cb: (data: AudioSpectrumState) => void) => () => void;
+  accentColor: string | null;
+  isLight: boolean;
+}) {
+  const rgb = useMemo(() => parseAmbientRgb(accentColor), [accentColor]);
+  const barRefs = useRef<(HTMLSpanElement | null)[]>([]);
+
+  const applyBands = useCallback((src?: number[] | null) => {
+    MINI_BAR_INDICES.forEach((idx, i) => {
+      const el = barRefs.current[i];
+      if (!el) return;
+      const raw = src && src.length > idx ? Math.max(0, Number(src[idx]) || 0) : 0.25 + (i % 3) * 0.18;
+      const boosted = raw > 0 ? Math.min(1, Math.pow(raw, 0.65) * 1.15) : 0.18;
+      const scale = Math.min(1, Math.max(0.22, boosted));
+      el.style.transform = `scaleY(${scale.toFixed(3)})`;
+    });
+  }, []);
+
+  useEffect(() => {
+    applyBands(bands);
+  }, [bands, applyBands]);
+
+  useEffect(() => {
+    if (!subscribeAudio) return;
+    return subscribeAudio((data) => {
+      applyBands(data.bands);
+    });
+  }, [subscribeAudio, applyBands]);
+
+  const barColor = isLight
+    ? `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.92)`
+    : `rgba(${Math.min(255, rgb.r + 70)}, ${Math.min(255, rgb.g + 70)}, ${Math.min(255, rgb.b + 70)}, 0.96)`;
+
+  return (
+    <div className="flex items-end gap-[2.5px] h-3.5 px-0.5 flex-shrink-0">
+      {MINI_BAR_INDICES.map((idx, i) => (
+        <span
+          key={idx}
+          ref={(el) => {
+            barRefs.current[i] = el;
+          }}
+          className="w-[2.5px] h-3.5 rounded-full origin-bottom"
+          style={{
+            backgroundColor: barColor,
+            transform: `scaleY(${(0.28 + (i % 3) * 0.2).toFixed(2)})`,
+          }}
+        />
+      ))}
+    </div>
+  );
+}
+
+/** Apple Liquid Glass Dynamic Island centered inside the 520x380 overlay window. */
+export const DynamicIsland = React.memo(function DynamicIsland({
+  media,
+  telemetry,
+  audio,
+  subscribeAudio,
+  pomodoro,
+  config,
+  displays,
+  activeDisplay,
+  theme,
+  ambientColor,
+  obstructed = false,
+  edgePeeked = false,
+  forceOpenSettingsSignal,
+  runtime = null,
+  externalToast = null,
+  onMediaAction,
+  onSetVolume,
+  onUpdatePomodoro,
+  onUpdateConfig,
+  onSwitchMonitor,
+  onResetLayout,
+  onSearchCity,
+  onSelectCity,
+  onToggleWidget,
+  onApplyScene,
+  onRestoreTaskbar,
+  onToggleStudio,
+  onToggleEco,
+  onHoverInteractive,
+  onExpandedChange,
+}: DynamicIslandProps) {
+  const [expanded, setExpanded] = useState(false);
+  const [activeTab, setActiveTab] = useState<IslandTab>('music');
+  const [pulse, setPulse] = useState<PulseEvent | null>(null);
+  const [artMode, setArtMode] = useState<'card' | 'vinyl'>('card');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [seekFraction, setSeekFraction] = useState<number | null>(null);
+  const [browserPeeked, setBrowserPeeked] = useState(false);
+
+  const isElectron = typeof window !== 'undefined' && Boolean(window.liquidAPI);
+  const pointerInsideRef = useRef(false);
+  const draggingRef = useRef(false);
+  const leaveTimerRef = useRef<number | null>(null);
+  const browserPeekLeaveRef = useRef<number | null>(null);
+  const pulseTimerRef = useRef<number | null>(null);
+  const lastExternalToastIdRef = useRef<number | null>(null);
+  const seekBarRef = useRef<HTMLDivElement | null>(null);
+  const volBarRef = useRef<HTMLDivElement | null>(null);
+
+  const isEcoUltraLight = runtime?.effectivePerformanceMode === 'ultraLight';
+
+  const visibilityState = resolveIslandVisibilityState(
+    config.islandMode,
+    obstructed,
+    edgePeeked || browserPeeked || Boolean(pulse?.peekOnTucked),
+    expanded
+  );
+  const isHidden = visibilityState === 'hidden';
+  const isTucked = visibilityState === 'tucked';
+
+  // Refs for detecting Live Activity Pulse events without firing on initial mount
+  const prevTrackRef = useRef<string | null>(null);
+  const prevCompletedRef = useRef<number | null>(null);
+  const prevPhaseRef = useRef<PomodoroPhase>(pomodoro.phase);
+  const prevRunningRef = useRef<boolean>(pomodoro.running);
+  const prevAcRef = useRef<boolean | null>(null);
+  const prevSpikeRef = useRef<boolean>(false);
+  const lastSpikeAtRef = useRef<number>(0);
+
+  const isLight = theme === 'light';
+  const accentRgb = useMemo(() => parseAmbientRgb(ambientColor), [ambientColor]);
+  const isPlaying = media?.status === 'Playing';
+  const hasTrack = Boolean(
+    media && media.status !== 'Closed' && !(media.status === 'Stopped' && !media.title)
+  );
+
+  // Clock tick for compact idle state & media interpolation
+  useEffect(() => {
+    const intervalMs = expanded && activeTab === 'music' && isPlaying ? 500 : 5000;
+    const id = window.setInterval(() => setNowMs(Date.now()), intervalMs);
+    return () => window.clearInterval(id);
+  }, [expanded, activeTab, isPlaying]);
+
+  // Notify main process when expanded state changes so edge-peek watcher stays synchronized
+  useEffect(() => {
+    onExpandedChange?.(expanded);
+  }, [expanded, onExpandedChange]);
+
+  // Synchronize interactive click-through state safely with immediate release on explicit collapse
+  const syncInteractive = useCallback(
+    (forceActive?: boolean) => {
+      if (leaveTimerRef.current !== null) {
+        window.clearTimeout(leaveTimerRef.current);
+        leaveTimerRef.current = null;
+      }
+      if (forceActive === false || isHidden || isTucked) {
+        pointerInsideRef.current = false;
+        onHoverInteractive(false);
+        return;
+      }
+      if (forceActive === true || expanded || draggingRef.current || pointerInsideRef.current) {
+        onHoverInteractive(true);
+      } else {
+        leaveTimerRef.current = window.setTimeout(() => {
+          leaveTimerRef.current = null;
+          if (!expanded && !draggingRef.current && !pointerInsideRef.current) {
+            onHoverInteractive(false);
+          }
+        }, 120);
+      }
+    },
+    [expanded, isHidden, isTucked, onHoverInteractive]
+  );
+
+  const collapseIsland = useCallback(() => {
+    pointerInsideRef.current = false;
+    draggingRef.current = false;
+    setExpanded(false);
+    syncInteractive(false);
+  }, [syncInteractive]);
+
+  useEffect(() => {
+    syncInteractive();
+  }, [expanded, isHidden, isTucked, syncInteractive]);
+
+  useEffect(() => {
+    return () => {
+      if (leaveTimerRef.current !== null) window.clearTimeout(leaveTimerRef.current);
+      if (browserPeekLeaveRef.current !== null) window.clearTimeout(browserPeekLeaveRef.current);
+      if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
+    };
+  }, []);
+
+  // Open settings tab when tray / IPC triggers forceOpenSettingsSignal
+  const prevSignalRef = useRef(forceOpenSettingsSignal);
+  useEffect(() => {
+    if (forceOpenSettingsSignal > prevSignalRef.current) {
+      prevSignalRef.current = forceOpenSettingsSignal;
+      setActiveTab('settings');
+      setExpanded(true);
+      onHoverInteractive(true);
+    }
+  }, [forceOpenSettingsSignal, onHoverInteractive]);
+
+  // Collapse on Escape key
+  useEffect(() => {
+    if (!expanded) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') collapseIsland();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [expanded, collapseIsland]);
+
+  const triggerPulse = useCallback((event: Omit<PulseEvent, 'id'>, durationMs: number = 3500) => {
+    if (pulseTimerRef.current !== null) {
+      window.clearTimeout(pulseTimerRef.current);
+    }
+    setPulse({ ...event, id: Date.now() });
+    pulseTimerRef.current = window.setTimeout(() => {
+      setPulse(null);
+      pulseTimerRef.current = null;
+    }, durationMs);
+  }, []);
+
+  // Pulse 0: External toast from main process / Dock / hotkeys (2.6s, peeks briefly even if tucked)
+  useEffect(() => {
+    if (!externalToast || externalToast.id === lastExternalToastIdRef.current) {
+      return;
+    }
+    lastExternalToastIdRef.current = externalToast.id;
+    const defaultSubtitle: Record<ToastNotification['kind'], string> = {
+      scene: 'Đã áp dụng không gian làm việc',
+      eco: 'Smart Eco Engine',
+      studio: 'Liquid Desktop Studio',
+      taskbar: 'Windows 11 Taskbar',
+      info: 'Liquid Studio',
+    };
+    triggerPulse(
+      {
+        kind: externalToast.kind,
+        title: externalToast.title,
+        subtitle: externalToast.subtitle || defaultSubtitle[externalToast.kind],
+        tab: 'settings',
+        peekOnTucked: true,
+      },
+      2600
+    );
+  }, [externalToast, triggerPulse]);
+
+  // Pulse 1: Track title change
+  useEffect(() => {
+    const title = media?.title?.trim() || '';
+    if (prevTrackRef.current === null) {
+      prevTrackRef.current = title;
+      return;
+    }
+    if (title && title !== prevTrackRef.current && media?.status === 'Playing') {
+      prevTrackRef.current = title;
+      triggerPulse({
+        kind: 'track',
+        title,
+        subtitle: media.artist || 'Spotify',
+        tab: 'music',
+      });
+    } else if (title !== prevTrackRef.current) {
+      prevTrackRef.current = title;
+    }
+  }, [media?.title, media?.artist, media?.status, triggerPulse]);
+
+  // Pulse 2: Pomodoro phase completion
+  useEffect(() => {
+    if (prevCompletedRef.current === null) {
+      prevCompletedRef.current = pomodoro.completedToday;
+      prevPhaseRef.current = pomodoro.phase;
+      prevRunningRef.current = pomodoro.running;
+      return;
+    }
+    const focusCompleted = pomodoro.completedToday > prevCompletedRef.current;
+    const breakCompleted =
+      prevPhaseRef.current !== 'focus' &&
+      pomodoro.phase === 'focus' &&
+      prevRunningRef.current &&
+      !pomodoro.running &&
+      pomodoro.remainingSec === pomodoro.totalSec;
+
+    if (focusCompleted || breakCompleted) {
+      triggerPulse({
+        kind: 'pomodoro',
+        title: focusCompleted ? 'Hoàn thành phiên tập trung!' : 'Hết giờ nghỉ!',
+        subtitle: `Chuyển sang ${PHASE_LABELS[pomodoro.phase]}`,
+        tab: 'focus',
+      });
+    }
+    prevCompletedRef.current = pomodoro.completedToday;
+    prevPhaseRef.current = pomodoro.phase;
+    prevRunningRef.current = pomodoro.running;
+  }, [pomodoro.completedToday, pomodoro.phase, pomodoro.running, pomodoro.remainingSec, pomodoro.totalSec, triggerPulse]);
+
+  // Pulse 3 & 4: Charger connect/disconnect + CPU/GPU > 85% spike
+  useEffect(() => {
+    if (!telemetry) return;
+
+    const acConnected = Boolean(telemetry.batteryAcOnline || telemetry.batteryCharging);
+    if (prevAcRef.current === null) {
+      prevAcRef.current = acConnected;
+    } else if (acConnected !== prevAcRef.current) {
+      prevAcRef.current = acConnected;
+      triggerPulse({
+        kind: 'power',
+        title: acConnected ? 'Đã cắm nguồn sạc' : 'Đang sử dụng pin',
+        subtitle: `${Math.round(telemetry.batteryPercent)}% pin`,
+        tab: 'system',
+      });
+    }
+
+    const isSpiking = telemetry.cpuPercent > 85 || telemetry.gpuPercent > 85;
+    const now = Date.now();
+    if (isSpiking && !prevSpikeRef.current && now - lastSpikeAtRef.current > 15000) {
+      lastSpikeAtRef.current = now;
+      const isCpu = telemetry.cpuPercent >= telemetry.gpuPercent;
+      triggerPulse({
+        kind: 'spike',
+        title: isCpu
+          ? `CPU tải cao ${Math.round(telemetry.cpuPercent)}%`
+          : `GPU tải cao ${Math.round(telemetry.gpuPercent)}%`,
+        subtitle: shortenCpuName(telemetry.cpuName),
+        tab: 'system',
+      });
+    }
+    prevSpikeRef.current = isSpiking;
+  }, [telemetry, triggerPulse]);
+
+  const activeTodo = useMemo(
+    () => config.todos.find((t) => t.id === pomodoro.activeTaskId && !t.done) ?? null,
+    [config.todos, pomodoro.activeTaskId]
+  );
+
+  const handlePomodoroToggle = () => {
+    onUpdatePomodoro(togglePomodoroRunning(pomodoro));
+  };
+
+  const handlePomodoroPhase = (phase: PomodoroPhase) => {
+    onUpdatePomodoro(switchPomodoroPhase(pomodoro, phase, config.pomodoroDurations));
+  };
+
+  const handlePomodoroReset = () => {
+    onUpdatePomodoro(resetPomodoro(pomodoro, config.pomodoroDurations));
+  };
+
+  const formattedClock = useMemo(() => {
+    const d = new Date(nowMs);
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  }, [nowMs]);
+
+  const durationSec = Math.max(0, media?.durationSec ?? 0);
+  const displayPosSec =
+    seekFraction !== null && durationSec > 0
+      ? seekFraction * durationSec
+      : interpolateMediaPosition(media, nowMs);
+  const progressPct =
+    durationSec > 0 ? Math.min(100, Math.max(0, (displayPosSec / durationSec) * 100)) : 0;
+
+  const volumeLevel = Math.min(1, Math.max(0, audio?.volume ?? 0.65));
+  const isMuted = Boolean(audio?.muted);
+
+  const calcFrac = (el: HTMLDivElement | null, clientX: number) => {
+    if (!el) return 0;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 ? Math.min(1, Math.max(0, (clientX - r.left) / r.width)) : 0;
+  };
+
+  // Adaptive Liquid Glass Styling (no backdropFilter on transparent Electron overlay)
+  const glassSurfaceStyle: React.CSSProperties = isLight
+    ? {
+        background: `linear-gradient(155deg, rgba(255, 255, 255, 0.94) 0%, rgba(244, 247, 252, 0.88) 60%, ${
+          isPlaying || expanded ? rgba(accentRgb, 0.16) : 'rgba(235, 240, 248, 0.90)'
+        } 100%)`,
+        borderStyle: 'solid',
+        borderWidth: '1px',
+        borderColor: 'rgba(255, 255, 255, 0.90)',
+        boxShadow:
+          '0 10px 26px -8px rgba(15, 23, 42, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.96), inset 0 -1px 0 rgba(15, 23, 42, 0.08)',
+        color: '#0F172A',
+      }
+    : {
+        background: `linear-gradient(155deg, rgba(22, 26, 36, 0.95) 0%, rgba(12, 15, 22, 0.92) 65%, ${
+          isPlaying || expanded ? rgba(accentRgb, 0.20) : 'rgba(10, 12, 18, 0.94)'
+        } 100%)`,
+        borderStyle: 'solid',
+        borderWidth: '1px',
+        borderColor: 'rgba(255, 255, 255, 0.18)',
+        boxShadow:
+          '0 12px 28px -8px rgba(0, 0, 0, 0.54), inset 0 1px 0 rgba(255, 255, 255, 0.34), inset 0 -1px 0 rgba(255, 255, 255, 0.07)',
+        color: '#F8FAFC',
+      };
+
+  const textMuted = isLight ? 'text-[#0F172A]/55' : 'text-slate-200/58';
+  const textSecondary = isLight ? 'text-[#0F172A]/74' : 'text-slate-200/78';
+  const pillBtn = isLight
+    ? 'bg-white/55 hover:bg-white/80 border-white/85 text-[#0F172A]'
+    : 'bg-white/12 hover:bg-white/22 border-white/20 text-white';
+
+  const islandMode = isHidden
+    ? 'hidden'
+    : expanded
+      ? 'expanded'
+      : isTucked
+        ? 'tucked'
+        : pulse
+          ? 'pulse'
+          : 'compact';
+
+  const targetDims =
+    islandMode === 'expanded'
+      ? {
+          width: 460,
+          height: activeTab === 'settings' ? 352 : 244,
+          y: 6,
+          opacity: 1,
+          borderTopLeftRadius: 26,
+          borderTopRightRadius: 26,
+          borderBottomLeftRadius: 26,
+          borderBottomRightRadius: 26,
+        }
+      : islandMode === 'pulse'
+        ? {
+            width: 336,
+            height: 44,
+            y: 6,
+            opacity: 1,
+            borderTopLeftRadius: 22,
+            borderTopRightRadius: 22,
+            borderBottomLeftRadius: 22,
+            borderBottomRightRadius: 22,
+          }
+        : islandMode === 'compact'
+          ? {
+              width: isEcoUltraLight ? 248 : 232,
+              height: 38,
+              y: 6,
+              opacity: 1,
+              borderTopLeftRadius: 20,
+              borderTopRightRadius: 20,
+              borderBottomLeftRadius: 20,
+              borderBottomRightRadius: 20,
+            }
+          : islandMode === 'tucked'
+            ? {
+                width: pulse ? 108 : 80,
+                height: 4,
+                y: 0,
+                opacity: 1,
+                borderTopLeftRadius: 0,
+                borderTopRightRadius: 0,
+                borderBottomLeftRadius: 8,
+                borderBottomRightRadius: 8,
+              }
+            : {
+                width: 76,
+                height: 4,
+                y: -44,
+                opacity: 0,
+                borderTopLeftRadius: 0,
+                borderTopRightRadius: 0,
+                borderBottomLeftRadius: 8,
+                borderBottomRightRadius: 8,
+              };
+
+  const tuckedBarAccent = pulse
+    ? pulse.kind === 'track' || pulse.kind === 'eco'
+      ? 'rgba(16, 185, 129, 0.92)'
+      : pulse.kind === 'pomodoro' || pulse.kind === 'taskbar'
+        ? 'rgba(245, 158, 11, 0.95)'
+        : pulse.kind === 'power' || pulse.kind === 'studio' || pulse.kind === 'info'
+          ? 'rgba(14, 165, 233, 0.92)'
+          : pulse.kind === 'scene'
+            ? 'rgba(139, 92, 246, 0.92)'
+            : 'rgba(244, 63, 94, 0.92)'
+    : isPlaying
+      ? rgba(accentRgb, 0.88)
+      : pomodoro.running
+        ? 'rgba(245, 158, 11, 0.88)'
+        : isEcoUltraLight
+          ? 'rgba(16, 185, 129, 0.78)'
+          : isLight
+            ? 'rgba(15, 23, 42, 0.28)'
+            : 'rgba(248, 250, 252, 0.42)';
+
+  const tuckedSurfaceStyle: React.CSSProperties = isLight
+    ? {
+        background: 'rgba(255, 255, 255, 0.72)',
+        borderStyle: 'solid',
+        borderWidth: '0 1px 1px 1px',
+        borderColor: 'rgba(15, 23, 42, 0.14)',
+        boxShadow: 'none',
+        color: '#0F172A',
+      }
+    : {
+        background: 'rgba(15, 18, 26, 0.76)',
+        borderStyle: 'solid',
+        borderWidth: '0 1px 1px 1px',
+        borderColor: 'rgba(255, 255, 255, 0.22)',
+        boxShadow: 'none',
+        color: '#F8FAFC',
+      };
+
+  const pomoPct =
+    pomodoro.totalSec > 0
+      ? Math.min(1, Math.max(0, 1 - pomodoro.remainingSec / pomodoro.totalSec))
+      : 0;
+
+  const tabs: { id: IslandTab; label: string; icon: React.ReactNode }[] = [
+    { id: 'music', label: 'Music', icon: <Music2 className="w-3.5 h-3.5" /> },
+    { id: 'system', label: 'System', icon: <Cpu className="w-3.5 h-3.5" /> },
+    { id: 'focus', label: 'Focus', icon: <Target className="w-3.5 h-3.5" /> },
+    { id: 'settings', label: 'Settings', icon: <Settings className="w-3.5 h-3.5" /> },
+  ];
+
+  const isNonInteractive = islandMode === 'hidden' || (islandMode === 'tucked' && isElectron);
+
+  return (
+    <div
+      className="w-full h-full flex justify-center items-start select-none pointer-events-none relative"
+      style={{ background: 'transparent', border: 'none', outline: 'none' }}
+    >
+      {/* Click-outside backdrop inside 520x380 window when expanded */}
+      {expanded && (
+        <div
+          className="fixed inset-0 pointer-events-auto z-0"
+          onClick={collapseIsland}
+        />
+      )}
+
+      <motion.div
+        initial={false}
+        animate={targetDims}
+        transition={SPRING}
+        onAnimationComplete={() => {
+          if (!expanded && !pointerInsideRef.current && !draggingRef.current) {
+            syncInteractive(false);
+          }
+        }}
+        onPointerEnter={() => {
+          if (browserPeekLeaveRef.current !== null) {
+            window.clearTimeout(browserPeekLeaveRef.current);
+            browserPeekLeaveRef.current = null;
+          }
+          if (!isElectron && islandMode === 'tucked') {
+            setBrowserPeeked(true);
+            return;
+          }
+          if (isHidden || isTucked) return;
+          pointerInsideRef.current = true;
+          syncInteractive(true);
+        }}
+        onPointerMove={() => {
+          if (isHidden || isTucked) return;
+          if (!pointerInsideRef.current) {
+            pointerInsideRef.current = true;
+            syncInteractive(true);
+          }
+        }}
+        onPointerLeave={() => {
+          if (!isElectron && browserPeeked && !expanded) {
+            browserPeekLeaveRef.current = window.setTimeout(() => {
+              browserPeekLeaveRef.current = null;
+              setBrowserPeeked(false);
+            }, 300);
+          }
+          pointerInsideRef.current = false;
+          syncInteractive();
+        }}
+        className={`relative z-10 overflow-hidden ${isNonInteractive ? 'pointer-events-none' : 'pointer-events-auto'}`}
+        style={islandMode === 'tucked' ? tuckedSurfaceStyle : glassSurfaceStyle}
+      >
+        {/* Top Apple Liquid Glass Fresnel rim highlight */}
+        {islandMode !== 'tucked' && islandMode !== 'hidden' && (
+          <div
+            className="absolute inset-x-0 top-0 h-[18px] pointer-events-none rounded-t-[inherit]"
+            style={{
+              background: isLight
+                ? 'linear-gradient(180deg, rgba(255,255,255,0.68) 0%, rgba(255,255,255,0) 100%)'
+                : 'linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0) 100%)',
+            }}
+          />
+        )}
+
+        <AnimatePresence initial={false}>
+          {/* STATE 0: TUCKED TOP-EDGE HANDLE (4px flush at y=0, 100% click-through in Electron) */}
+          {islandMode === 'tucked' && (
+            <motion.div
+              key="tucked"
+              initial={{ opacity: 0, scale: 0.96 }}
+              animate={{
+                opacity: 1,
+                scale: 1,
+                pointerEvents: isElectron ? ('none' as const) : ('auto' as const),
+                transition: { duration: 0.14, ease: 'easeOut' },
+              }}
+              exit={{
+                opacity: 0,
+                scale: 0.94,
+                pointerEvents: 'none' as const,
+                transition: { duration: 0.11, ease: 'easeOut' },
+              }}
+              className="absolute inset-x-0 top-0 h-[4px] flex items-center justify-center px-2"
+            >
+              <span
+                className={`h-[2px] rounded-full transition-all duration-300 ${
+                  pulse ? 'w-14 animate-pulse' : isPlaying || pomodoro.running ? 'w-10' : 'w-8'
+                }`}
+                style={{ backgroundColor: tuckedBarAccent }}
+              />
+            </motion.div>
+          )}
+
+          {/* STATE 1: COMPACT PILL (~232x38px) */}
+          {islandMode === 'compact' && (
+            <motion.button
+              key="compact"
+              type="button"
+              onClick={() => {
+                setActiveTab(isPlaying ? 'music' : pomodoro.running ? 'focus' : 'music');
+                setExpanded(true);
+              }}
+              initial={{ opacity: 0, scale: 0.96 }}
+              animate={{
+                opacity: 1,
+                scale: 1,
+                pointerEvents: 'auto' as const,
+                transition: { duration: 0.15, ease: 'easeOut' },
+              }}
+              exit={{
+                opacity: 0,
+                scale: 0.94,
+                pointerEvents: 'none' as const,
+                transition: { duration: 0.11, ease: 'easeOut' },
+              }}
+              className="absolute inset-x-0 top-0 h-[38px] px-3 flex items-center justify-between gap-2 cursor-pointer focus:outline-none z-10"
+            >
+              {isPlaying && media?.title ? (
+                <>
+                  <div className="w-6 h-6 rounded-full overflow-hidden flex-shrink-0 border border-white/30 shadow-sm">
+                    {media.thumbnailBase64 ? (
+                      <img
+                        src={media.thumbnailBase64}
+                        alt={media.title}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center bg-emerald-500/40">
+                        <Music2 className="w-3 h-3" />
+                      </div>
+                    )}
+                  </div>
+                  <span className="flex-1 min-w-0 text-left text-[12px] font-semibold truncate">
+                    {media.title}
+                  </span>
+                  {isEcoUltraLight && (
+                    <span
+                      title="Chế độ Siêu nhẹ (Eco)"
+                      className="w-4 h-4 rounded-full bg-emerald-500/18 text-emerald-400 flex items-center justify-center flex-shrink-0"
+                    >
+                      <Leaf className="w-2.5 h-2.5" />
+                    </span>
+                  )}
+                  <MiniAudioBars
+                    bands={audio && 'bands' in audio ? audio.bands : undefined}
+                    subscribeAudio={subscribeAudio}
+                    accentColor={ambientColor}
+                    isLight={isLight}
+                  />
+                </>
+              ) : pomodoro.running ? (
+                <>
+                  <div className="flex items-center gap-2 min-w-0">
+                    <svg width="20" height="20" viewBox="0 0 20 20" className="-rotate-90 flex-shrink-0">
+                      <circle
+                        cx="10"
+                        cy="10"
+                        r="7.5"
+                        fill="none"
+                        stroke={isLight ? 'rgba(15,23,42,0.14)' : 'rgba(255,255,255,0.2)'}
+                        strokeWidth="2.4"
+                      />
+                      <circle
+                        cx="10"
+                        cy="10"
+                        r="7.5"
+                        fill="none"
+                        stroke="#f59e0b"
+                        strokeWidth="2.4"
+                        strokeLinecap="round"
+                        strokeDasharray={2 * Math.PI * 7.5}
+                        strokeDashoffset={2 * Math.PI * 7.5 * (1 - pomoPct)}
+                      />
+                    </svg>
+                    <span className="text-[11.5px] font-medium truncate">
+                      {activeTodo ? activeTodo.text : PHASE_LABELS[pomodoro.phase]}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-shrink-0">
+                    {isEcoUltraLight && (
+                      <span
+                        title="Chế độ Siêu nhẹ (Eco)"
+                        className="w-4 h-4 rounded-full bg-emerald-500/18 text-emerald-400 flex items-center justify-center"
+                      >
+                        <Leaf className="w-2.5 h-2.5" />
+                      </span>
+                    )}
+                    <span className="text-[12px] font-bold tabular-nums">
+                      {formatTimeMmSs(pomodoro.remainingSec)}
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[12px] font-bold tabular-nums">{formattedClock}</span>
+                    {isEcoUltraLight && (
+                      <span
+                        title="Chế độ Siêu nhẹ (Eco)"
+                        className="w-4 h-4 rounded-full bg-emerald-500/18 text-emerald-400 flex items-center justify-center flex-shrink-0"
+                      >
+                        <Leaf className="w-2.5 h-2.5" />
+                      </span>
+                    )}
+                  </div>
+                  <span className={`text-[11px] font-medium tabular-nums ${textSecondary}`}>
+                    CPU {Math.round(telemetry?.cpuPercent ?? 0)}%
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold tabular-nums">
+                    {telemetry?.batteryCharging || telemetry?.batteryAcOnline ? (
+                      <BatteryCharging className="w-3.5 h-3.5 text-emerald-500" />
+                    ) : (
+                      <Battery className="w-3.5 h-3.5 opacity-80" />
+                    )}
+                    {Math.round(telemetry?.batteryPercent ?? 100)}%
+                  </span>
+                </>
+              )}
+            </motion.button>
+          )}
+
+          {/* STATE 2: LIVE ACTIVITY PULSE (~336x44px, auto-dismiss) */}
+          {islandMode === 'pulse' && pulse && (
+            <motion.button
+              key={`pulse-${pulse.id}`}
+              type="button"
+              onClick={() => {
+                setPulse(null);
+                setActiveTab(pulse.tab);
+                setExpanded(true);
+              }}
+              initial={{ opacity: 0, scale: 0.96 }}
+              animate={{
+                opacity: 1,
+                scale: 1,
+                pointerEvents: 'auto' as const,
+                transition: { duration: 0.16, ease: 'easeOut' },
+              }}
+              exit={{
+                opacity: 0,
+                scale: 0.94,
+                pointerEvents: 'none' as const,
+                transition: { duration: 0.11, ease: 'easeOut' },
+              }}
+              className="absolute inset-x-0 top-0 h-[44px] px-3.5 flex items-center justify-between gap-2.5 cursor-pointer focus:outline-none z-10"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div
+                  className={`w-7 h-7 rounded-full flex items-center justify-center flex-shrink-0 ${
+                    pulse.kind === 'track' || pulse.kind === 'eco'
+                      ? 'bg-emerald-500/20 text-emerald-400'
+                      : pulse.kind === 'pomodoro' || pulse.kind === 'taskbar'
+                        ? 'bg-amber-500/20 text-amber-400'
+                        : pulse.kind === 'power' || pulse.kind === 'studio' || pulse.kind === 'info'
+                          ? 'bg-sky-500/20 text-sky-400'
+                          : pulse.kind === 'scene'
+                            ? 'bg-violet-500/20 text-violet-400'
+                            : 'bg-rose-500/20 text-rose-400'
+                  }`}
+                >
+                  {pulse.kind === 'track' && <Music2 className="w-3.5 h-3.5" />}
+                  {pulse.kind === 'pomodoro' && <CheckCircle2 className="w-3.5 h-3.5" />}
+                  {pulse.kind === 'power' && <Zap className="w-3.5 h-3.5" />}
+                  {pulse.kind === 'spike' && <Cpu className="w-3.5 h-3.5" />}
+                  {pulse.kind === 'scene' && <Sparkles className="w-3.5 h-3.5" />}
+                  {pulse.kind === 'eco' && <Leaf className="w-3.5 h-3.5" />}
+                  {pulse.kind === 'studio' && <Layers className="w-3.5 h-3.5" />}
+                  {pulse.kind === 'taskbar' && <RotateCcw className="w-3.5 h-3.5" />}
+                  {pulse.kind === 'info' && <Sparkles className="w-3.5 h-3.5" />}
+                </div>
+                <div className="text-left min-w-0">
+                  <div className="text-[12px] font-semibold truncate leading-tight">
+                    {pulse.title}
+                  </div>
+                  <div className={`text-[10.5px] truncate leading-tight ${textMuted}`}>
+                    {pulse.subtitle}
+                  </div>
+                </div>
+              </div>
+
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border flex-shrink-0 ${pillBtn}`}
+              >
+                Mở
+              </span>
+            </motion.button>
+          )}
+
+          {/* STATE 3: EXPANDED ISLAND (centered fixed 460px width so text never squishes while collapsing) */}
+          {islandMode === 'expanded' && (
+            <motion.div
+              key="expanded"
+              initial={{ opacity: 0, scale: 0.96, x: '-50%' }}
+              animate={{
+                opacity: 1,
+                scale: 1,
+                x: '-50%',
+                pointerEvents: 'auto' as const,
+                transition: { duration: 0.16, ease: 'easeOut' },
+              }}
+              exit={{
+                opacity: 0,
+                scale: 0.94,
+                x: '-50%',
+                pointerEvents: 'none' as const,
+                transition: { duration: 0.11, ease: 'easeOut' },
+              }}
+              style={{ left: '50%' }}
+              className="absolute top-0 w-[460px] flex flex-col z-10"
+            >
+              {/* Top Glass Tab Bar */}
+              <div className="px-3 pt-2.5 pb-1.5 flex items-center justify-between gap-2">
+                <div
+                  className={`flex items-center gap-1 p-0.5 rounded-full border ${
+                    isLight ? 'bg-white/40 border-white/70' : 'bg-white/6 border-white/14'
+                  }`}
+                >
+                  {tabs.map((tab) => {
+                    const active = activeTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setActiveTab(tab.id)}
+                        className={`relative px-2.5 py-1 rounded-full text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                          active
+                            ? isLight
+                              ? 'text-[#0F172A]'
+                              : 'text-white'
+                            : textSecondary
+                        }`}
+                      >
+                        {active && (
+                          <motion.span
+                            layoutId="island-tab-indicator"
+                            transition={SPRING}
+                            className={`absolute inset-0 rounded-full -z-10 ${
+                              isLight
+                                ? 'bg-white/90 shadow-sm'
+                                : 'bg-white/20 border border-white/25'
+                            }`}
+                          />
+                        )}
+                        {tab.icon}
+                        <span>{tab.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center gap-1.5 flex-shrink-0">
+                  {isEcoUltraLight && (
+                    <button
+                      type="button"
+                      title="Chế độ Siêu nhẹ (Eco) đang bật"
+                      onClick={() => setActiveTab('settings')}
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[10px] font-semibold cursor-pointer transition-colors ${
+                        isLight
+                          ? 'bg-emerald-500/14 border-emerald-600/28 text-emerald-800'
+                          : 'bg-emerald-500/18 border-emerald-400/30 text-emerald-300'
+                      }`}
+                    >
+                      <Leaf className="w-2.5 h-2.5" />
+                      <span>Eco</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    aria-label="Thu gọn Dynamic Island"
+                    onClick={collapseIsland}
+                    className={`w-6 h-6 rounded-full border flex items-center justify-center cursor-pointer transition-colors ${pillBtn}`}
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Tab Body */}
+              <div className="px-3.5 pb-3 pt-0.5">
+                {/* TAB 1: MUSIC */}
+                {activeTab === 'music' && (
+                  <div className="flex flex-col gap-2">
+                    {!hasTrack ? (
+                      <div className="h-[174px] flex flex-col items-center justify-center text-center gap-2">
+                        <Music2 className="w-7 h-7 opacity-60" />
+                        <p className={`text-[12.5px] font-semibold ${textSecondary}`}>
+                          Spotify hiện chưa phát nhạc
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => window.liquidAPI?.openSpotify?.()}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-[11.5px] font-semibold cursor-pointer ${pillBtn}`}
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Mở Spotify</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="flex items-center gap-3 min-w-0">
+                          <AlbumArtwork
+                            thumbnailBase64={media?.thumbnailBase64 ?? null}
+                            title={media?.title ?? 'Spotify'}
+                            isPlaying={Boolean(isPlaying)}
+                            mode={artMode}
+                            onToggleMode={() => setArtMode((m) => (m === 'card' ? 'vinyl' : 'card'))}
+                            size={50}
+                            accentRgb={accentRgb}
+                            theme={theme}
+                          />
+                          <div className="flex-1 min-w-0">
+                            <MarqueeTitle
+                              text={media?.title || 'Không rõ bài hát'}
+                              active={Boolean(isPlaying)}
+                              className="text-[13.5px] font-semibold leading-tight"
+                            />
+                            <p className={`text-[11.5px] truncate ${textSecondary}`}>
+                              {media?.artist || 'Nghệ sĩ chưa rõ'}
+                              {media?.album ? ` · ${media.album}` : ''}
+                            </p>
+                          </div>
+                        </div>
+
+                        <AudioSpectrumCanvas
+                          bands={audio && 'bands' in audio ? audio.bands : undefined}
+                          subscribeAudio={subscribeAudio}
+                          isPlaying={Boolean(isPlaying)}
+                          accentColor={ambientColor}
+                          theme={theme}
+                          height={34}
+                          barCount={16}
+                          mirror
+                        />
+
+                        {/* Seek bar */}
+                        <div className="flex items-center gap-2">
+                          <span className={`text-[10.5px] tabular-nums w-9 ${textMuted}`}>
+                            {formatTimeMmSs(displayPosSec)}
+                          </span>
+                          <div
+                            ref={seekBarRef}
+                            onPointerDown={(e) => {
+                              if (!durationSec) return;
+                              draggingRef.current = true;
+                              syncInteractive(true);
+                              e.currentTarget.setPointerCapture(e.pointerId);
+                              setSeekFraction(calcFrac(seekBarRef.current, e.clientX));
+                            }}
+                            onPointerMove={(e) => {
+                              if (seekFraction === null) return;
+                              setSeekFraction(calcFrac(seekBarRef.current, e.clientX));
+                            }}
+                            onPointerUp={(e) => {
+                              if (seekFraction !== null) {
+                                const frac = calcFrac(seekBarRef.current, e.clientX);
+                                setSeekFraction(null);
+                                if (durationSec > 0) {
+                                  onMediaAction('seek', Number((frac * durationSec).toFixed(2)));
+                                }
+                              }
+                              draggingRef.current = false;
+                              syncInteractive();
+                              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                                e.currentTarget.releasePointerCapture(e.pointerId);
+                              }
+                            }}
+                            className="flex-1 h-3 flex items-center cursor-pointer touch-none"
+                          >
+                            <div
+                              className={`w-full h-1.5 rounded-full overflow-hidden ${
+                                isLight ? 'bg-slate-900/14' : 'bg-white/16'
+                              }`}
+                            >
+                              <div
+                                className="h-full rounded-full"
+                                style={{
+                                  width: `${progressPct}%`,
+                                  backgroundColor: isLight ? '#0F172A' : '#FFFFFF',
+                                }}
+                              />
+                            </div>
+                          </div>
+                          <span className={`text-[10.5px] tabular-nums w-9 text-right ${textMuted}`}>
+                            {formatTimeMmSs(durationSec)}
+                          </span>
+                        </div>
+
+                        {/* Transport + Volume */}
+                        <div className="flex items-center justify-between gap-2 pt-0.5">
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              aria-label="Bài trước"
+                              onClick={() => onMediaAction('prev')}
+                              className={`w-7 h-7 rounded-full border flex items-center justify-center cursor-pointer ${pillBtn}`}
+                            >
+                              <SkipBack className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={isPlaying ? 'Tạm dừng' : 'Phát'}
+                              onClick={() => onMediaAction('playPause')}
+                              className="w-8 h-8 rounded-full border flex items-center justify-center cursor-pointer shadow"
+                              style={{
+                                backgroundColor: isLight ? '#0F172A' : '#F8FAFC',
+                                color: isLight ? '#F8FAFC' : '#0F172A',
+                                borderColor: 'rgba(255,255,255,0.45)',
+                              }}
+                            >
+                              {isPlaying ? (
+                                <Pause className="w-3.5 h-3.5 fill-current" />
+                              ) : (
+                                <Play className="w-3.5 h-3.5 fill-current translate-x-[0.5px]" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Bài tiếp theo"
+                              onClick={() => onMediaAction('next')}
+                              className={`w-7 h-7 rounded-full border flex items-center justify-center cursor-pointer ${pillBtn}`}
+                            >
+                              <SkipForward className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+
+                          <div className={`flex items-center gap-2 px-2.5 py-1 rounded-full border ${pillBtn}`}>
+                            <button
+                              type="button"
+                              aria-label={isMuted ? 'Bật tiếng' : 'Tắt tiếng'}
+                              onClick={() => onSetVolume(undefined, !isMuted)}
+                              className="cursor-pointer"
+                            >
+                              {isMuted || volumeLevel === 0 ? (
+                                <VolumeX className="w-3.5 h-3.5" />
+                              ) : (
+                                <Volume2 className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                            <div
+                              ref={volBarRef}
+                              onPointerDown={(e) => {
+                                draggingRef.current = true;
+                                syncInteractive(true);
+                                e.currentTarget.setPointerCapture(e.pointerId);
+                                onSetVolume(Number(calcFrac(volBarRef.current, e.clientX).toFixed(2)), false);
+                              }}
+                              onPointerMove={(e) => {
+                                if (!(e.buttons & 1)) return;
+                                onSetVolume(Number(calcFrac(volBarRef.current, e.clientX).toFixed(2)), false);
+                              }}
+                              onPointerUp={(e) => {
+                                draggingRef.current = false;
+                                syncInteractive();
+                                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                                  e.currentTarget.releasePointerCapture(e.pointerId);
+                                }
+                              }}
+                              className="w-20 h-3 flex items-center cursor-pointer touch-none"
+                            >
+                              <div
+                                className={`w-full h-1 rounded-full overflow-hidden ${
+                                  isLight ? 'bg-slate-900/15' : 'bg-white/20'
+                                }`}
+                              >
+                                <div
+                                  className="h-full rounded-full"
+                                  style={{
+                                    width: `${(isMuted ? 0 : volumeLevel) * 100}%`,
+                                    backgroundColor: isLight ? '#0F172A' : '#FFFFFF',
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {/* TAB 2: SYSTEM */}
+                {activeTab === 'system' && (
+                  <div className="flex flex-col gap-2">
+                    <div className="grid grid-cols-3 gap-2">
+                      {[
+                        {
+                          label: 'CPU',
+                          pct: telemetry?.cpuPercent ?? 0,
+                          sub: telemetry ? `${telemetry.cpuClockGhz.toFixed(1)} GHz` : '—',
+                          color: '#0ea5e9',
+                        },
+                        {
+                          label: 'RAM',
+                          pct: telemetry?.ramPercent ?? 0,
+                          sub: telemetry
+                            ? `${telemetry.ramUsedGb.toFixed(1)}/${telemetry.ramTotalGb.toFixed(1)}G`
+                            : '—',
+                          color: '#a855f7',
+                        },
+                        {
+                          label: 'GPU',
+                          pct: telemetry?.gpuPercent ?? 0,
+                          sub: telemetry ? `VRAM ${telemetry.gpuMemUsedGb.toFixed(1)}G` : '—',
+                          color: '#10b981',
+                        },
+                      ].map((card) => (
+                        <div
+                          key={card.label}
+                          className={`p-2.5 rounded-2xl border flex flex-col justify-between gap-1.5 ${
+                            isLight ? 'bg-white/50 border-white/80' : 'bg-white/8 border-white/15'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className={`text-[10.5px] font-semibold uppercase ${textMuted}`}>
+                              {card.label}
+                            </span>
+                            <span className="text-[16px] font-bold tabular-nums">
+                              {Math.round(card.pct)}%
+                            </span>
+                          </div>
+                          <div
+                            className={`w-full h-1.5 rounded-full overflow-hidden ${
+                              isLight ? 'bg-slate-900/12' : 'bg-white/14'
+                            }`}
+                          >
+                            <div
+                              className="h-full rounded-full transition-all duration-300"
+                              style={{
+                                width: `${Math.min(100, Math.max(0, card.pct))}%`,
+                                backgroundColor: card.color,
+                              }}
+                            />
+                          </div>
+                          <span className={`text-[10.5px] font-medium tabular-nums truncate ${textSecondary}`}>
+                            {card.sub}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div
+                      className={`px-3 py-2 rounded-2xl border flex items-center justify-between gap-2 text-[11.5px] tabular-nums ${
+                        isLight ? 'bg-white/50 border-white/80' : 'bg-white/8 border-white/15'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Wifi className="w-3.5 h-3.5 opacity-80 flex-shrink-0" />
+                        <span className="inline-flex items-center gap-0.5">
+                          <ArrowDown className="w-3 h-3 text-sky-500" />
+                          {formatBytesPerSec(telemetry?.netRxBps ?? 0)}
+                        </span>
+                        <span className="inline-flex items-center gap-0.5">
+                          <ArrowUp className="w-3 h-3 text-indigo-500" />
+                          {formatBytesPerSec(telemetry?.netTxBps ?? 0)}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 flex-shrink-0 font-semibold">
+                        {telemetry?.batteryCharging || telemetry?.batteryAcOnline ? (
+                          <BatteryCharging className="w-3.5 h-3.5 text-emerald-500" />
+                        ) : (
+                          <Battery className="w-3.5 h-3.5 opacity-80" />
+                        )}
+                        <span>{Math.round(telemetry?.batteryPercent ?? 100)}%</span>
+                      </div>
+                    </div>
+
+                    <div className={`text-[10.5px] text-center truncate ${textMuted}`}>
+                      {shortenCpuName(telemetry?.cpuName)} · {telemetry?.gpuName || 'Integrated Graphics'}
+                    </div>
+                  </div>
+                )}
+
+                {/* TAB 3: FOCUS */}
+                {activeTab === 'focus' && (
+                  <div className="flex flex-col gap-2.5 py-0.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1">
+                        {(['focus', 'shortBreak', 'longBreak'] as PomodoroPhase[]).map((ph) => {
+                          const active = pomodoro.phase === ph;
+                          return (
+                            <button
+                              key={ph}
+                              type="button"
+                              onClick={() => handlePomodoroPhase(ph)}
+                              className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border cursor-pointer transition-colors ${
+                                active
+                                  ? isLight
+                                    ? 'bg-[#0F172A] text-white border-[#0F172A]'
+                                    : 'bg-white text-[#0F172A] border-white'
+                                  : pillBtn
+                              }`}
+                            >
+                              {PHASE_LABELS[ph]}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <span
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border ${pillBtn}`}
+                      >
+                        <Flame className="w-3 h-3 text-amber-500" />
+                        {pomodoro.completedToday} phiên
+                      </span>
+                    </div>
+
+                    <div
+                      className={`px-3.5 py-2.5 rounded-2xl border flex items-center justify-between gap-3 ${
+                        isLight ? 'bg-white/50 border-white/80' : 'bg-white/8 border-white/15'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[30px] font-bold tracking-tight tabular-nums leading-none">
+                          {formatTimeMmSs(pomodoro.remainingSec)}
+                        </div>
+                        <div className={`text-[11px] truncate mt-1 ${textSecondary}`}>
+                          {activeTodo
+                            ? `Mục tiêu: ${activeTodo.text}`
+                            : `${PHASE_LABELS[pomodoro.phase]} · ${Math.round(pomoPct * 100)}%`}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 flex-shrink-0">
+                        <button
+                          type="button"
+                          onClick={handlePomodoroToggle}
+                          className="px-3.5 py-1.5 rounded-full text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer shadow"
+                          style={{
+                            backgroundColor: isLight ? '#0F172A' : '#F8FAFC',
+                            color: isLight ? '#F8FAFC' : '#0F172A',
+                          }}
+                        >
+                          {pomodoro.running ? (
+                            <>
+                              <Pause className="w-3.5 h-3.5 fill-current" />
+                              <span>Tạm dừng</span>
+                            </>
+                          ) : (
+                            <>
+                              <Play className="w-3.5 h-3.5 fill-current" />
+                              <span>Bắt đầu</span>
+                            </>
+                          )}
+                        </button>
+
+                        <button
+                          type="button"
+                          aria-label="Đặt lại Pomodoro"
+                          onClick={handlePomodoroReset}
+                          className={`w-8 h-8 rounded-full border flex items-center justify-center cursor-pointer ${pillBtn}`}
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* TAB 4: SETTINGS (embeds 4-tab compact ControlCenter v2) */}
+                {activeTab === 'settings' && (
+                  <ControlCenter
+                    config={config}
+                    displays={displays}
+                    activeDisplay={activeDisplay}
+                    theme={theme}
+                    compact
+                    runtime={runtime}
+                    onUpdateConfig={onUpdateConfig}
+                    onSwitchMonitor={onSwitchMonitor}
+                    onResetLayout={onResetLayout}
+                    onSearchCity={onSearchCity}
+                    onSelectCity={onSelectCity}
+                    onToggleWidget={onToggleWidget}
+                    onApplyScene={onApplyScene}
+                    onRestoreTaskbar={onRestoreTaskbar}
+                    onToggleStudio={onToggleStudio}
+                    onToggleEco={onToggleEco}
+                  />
+                )}
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </motion.div>
+    </div>
+  );
+});

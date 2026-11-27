@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Build outputs & native binaries
+dist/
+dist-electron/
+native/bin/
+*.exe
+*.dll
+*.pdb
+
+# Backups, temp & logs
+*.bak
+*.tmp
+*.log
+
+# Environment & local secrets
+.env
+.env.*
+*.local
+
+# OS & test coverage
+.DS_Store
+Thumbs.db
+coverage/
+
+# Editor directories
+.vscode/
+.idea/
