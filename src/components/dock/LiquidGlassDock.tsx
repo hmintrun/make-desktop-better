@@ -640,8 +640,9 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
   const isLight = theme === 'light';
   const isEcoActive = runtime.effectivePerformanceMode === 'ultraLight';
   const isCrystal = config.dock.iconStyle === 'crystal-mono';
+  // The dock can still receive input while Eco pauses the covered desktop canvas.
   const magnificationAllowed =
-    config.dock.magnification && !runtime.frozen && runtime.effectivePerformanceMode !== 'ultraLight';
+    visibilityState === 'visible' && config.dock.magnification && !isEcoActive;
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const capsuleRef = useRef<HTMLDivElement | null>(null);

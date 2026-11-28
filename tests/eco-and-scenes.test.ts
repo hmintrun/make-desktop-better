@@ -772,6 +772,65 @@ describe('DynamicIsland smooth expand -> close transition', () => {
   });
 });
 
+describe('LiquidGlassDock hover magnification', () => {
+  it('magnifies a revealed dock over an occluded desktop and resets when it tucks away', () => {
+    vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame'] });
+    try {
+      const demo = createDemoBundle();
+      const pinnedItems = [demo.dockApps.pinned[0]];
+      const config = { ...demo.config, dock: { ...demo.config.dock, pinnedItems } };
+      const runtime = {
+        ...demo.runtime,
+        desktopOccluded: true,
+        dockObstructed: true,
+        dockPeeked: true,
+        frozen: true,
+      };
+      const props = {
+        config,
+        dockApps: { pinned: pinnedItems, running: [] },
+        runtime,
+        visibilityState: resolveDockVisibilityState(config.dock, runtime),
+        theme: 'dark' as const,
+        onDockAction: vi.fn(),
+        onUpdateDockConfig: vi.fn(),
+        onToggleEco: vi.fn(),
+        onPickApp: vi.fn(),
+        onOpenControlCenter: vi.fn(),
+        onHoverInteractive: vi.fn(),
+      };
+      const { rerender } = render(React.createElement(LiquidGlassDock, props));
+      const icon = screen.getByRole<HTMLButtonElement>('button', { name: pinnedItems[0].name });
+      const slot = icon.closest('[data-dock-slot-id]')!;
+      vi.spyOn(slot, 'getBoundingClientRect').mockReturnValue(new DOMRect(100, 0, 40, 40));
+      const hoverIcon = () => {
+        fireEvent(icon, new MouseEvent('pointermove', { bubbles: true, clientX: 120 }));
+        act(() => vi.advanceTimersToNextFrame());
+      };
+
+      hoverIcon();
+      expect(icon.style.transform).toContain('scale(1.320)');
+
+      const tuckedRuntime = { ...runtime, dockPeeked: false };
+      rerender(React.createElement(LiquidGlassDock, {
+        ...props,
+        runtime: tuckedRuntime,
+        visibilityState: resolveDockVisibilityState(config.dock, tuckedRuntime),
+      }));
+      expect(icon.style.transform).toContain('scale(1)');
+
+      rerender(React.createElement(LiquidGlassDock, {
+        ...props,
+        runtime: { ...runtime, effectivePerformanceMode: 'ultraLight' },
+      }));
+      hoverIcon();
+      expect(icon.style.transform).toContain('scale(1)');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('LiquidGlassDock Multi-Window Switcher, Matching Isolation, Auto-Shrink & Ungrouped Mode', () => {
   it('never swallows running windows whose title mentions "Chrome" or "Antigravity" into pinned Chrome/Antigravity', () => {
     const demo = createDemoBundle(1920, 1080);
