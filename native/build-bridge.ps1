@@ -49,9 +49,67 @@ function Resolve-FxDll([string]$name) {
     return (Join-Path $fxDir $name)
 }
 
-$winMdDir = Join-Path $winDir "System32\WinMetadata"
+function Resolve-WinMdReferences {
+    $winMdDir = Join-Path $winDir "System32\WinMetadata"
+    $sysWinMds = @(
+        (Join-Path $winMdDir "Windows.Media.winmd"),
+        (Join-Path $winMdDir "Windows.Foundation.winmd"),
+        (Join-Path $winMdDir "Windows.Storage.winmd")
+    )
+    if (($sysWinMds | Where-Object { -not (Test-Path $_) }).Count -eq 0) {
+        return @($sysWinMds | ForEach-Object { "/r:$_" })
+    }
 
-$args = @(
+    $kitsRoots = @(
+        ${env:ProgramFiles(x86)},
+        $env:ProgramFiles
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+
+    foreach ($progRoot in $kitsRoots) {
+        $unionRoot = Join-Path $progRoot "Windows Kits\10\UnionMetadata"
+        if (Test-Path $unionRoot) {
+            $verDirs = Get-ChildItem -Path $unionRoot -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '^\d+(\.\d+)+$' } |
+                Sort-Object { [Version]$_.Name } -Descending
+
+            foreach ($dir in $verDirs) {
+                $unionWinMd = Join-Path $dir.FullName "Windows.winmd"
+                if (Test-Path $unionWinMd) {
+                    Write-Host "Using Windows SDK UnionMetadata: $unionWinMd"
+                    return @("/r:$unionWinMd")
+                }
+            }
+
+            $directWinMd = Join-Path $unionRoot "Windows.winmd"
+            if (Test-Path $directWinMd) {
+                Write-Host "Using Windows SDK UnionMetadata: $directWinMd"
+                return @("/r:$directWinMd")
+            }
+        }
+
+        $refRoot = Join-Path $progRoot "Windows Kits\10\References"
+        if (Test-Path $refRoot) {
+            $refDirs = Get-ChildItem -Path $refRoot -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '^\d+(\.\d+)+$' } |
+                Sort-Object { [Version]$_.Name } -Descending
+
+            foreach ($dir in $refDirs) {
+                $foundation = Get-ChildItem -Path (Join-Path $dir.FullName "Windows.Foundation.FoundationContract") -Recurse -Filter "Windows.Foundation.FoundationContract.winmd" -ErrorAction SilentlyContinue | Select-Object -First 1
+                $universal = Get-ChildItem -Path (Join-Path $dir.FullName "Windows.Foundation.UniversalApiContract") -Recurse -Filter "Windows.Foundation.UniversalApiContract.winmd" -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($foundation -and $universal) {
+                    Write-Host "Using Windows SDK Contract WinMDs from $($dir.FullName)"
+                    return @("/r:$($foundation.FullName)", "/r:$($universal.FullName)")
+                }
+            }
+        }
+    }
+
+    throw "Windows Runtime metadata (.winmd) not found in '$winMdDir' or 'Windows Kits\10\UnionMetadata'."
+}
+
+$winMdRefs = @(Resolve-WinMdReferences)
+
+$cscArgs = @(
     "/platform:x64",
     "/optimize+",
     "/nologo",
@@ -66,13 +124,10 @@ $args = @(
     ("/r:" + (Resolve-FxDll "System.Runtime.dll")),
     ("/r:" + (Resolve-FxDll "System.Threading.Tasks.dll")),
     ("/r:" + (Resolve-FxDll "System.IO.dll")),
-    ("/r:" + (Resolve-FxDll "System.Runtime.InteropServices.WindowsRuntime.dll")),
-    ("/r:" + (Join-Path $winMdDir "Windows.Media.winmd")),
-    ("/r:" + (Join-Path $winMdDir "Windows.Foundation.winmd")),
-    ("/r:" + (Join-Path $winMdDir "Windows.Storage.winmd"))
-) + $sources
+    ("/r:" + (Resolve-FxDll "System.Runtime.InteropServices.WindowsRuntime.dll"))
+) + $winMdRefs + $sources
 
-& $csc @args
+& $csc @cscArgs
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }

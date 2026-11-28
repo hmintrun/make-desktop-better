@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Test (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify shared TypeScript declaration parity
+        shell: pwsh
+        run: |
+          $typesHash = (Get-FileHash src/lib/types.ts).Hash
+          $declHash = (Get-FileHash src/lib/types.electron.d.ts).Hash
+          if ($typesHash -ne $declHash) {
+            throw "SHA-256 mismatch: src/lib/types.ts ($typesHash) != src/lib/types.electron.d.ts ($declHash)"
+          }
+          Write-Host "Verified SHA-256 parity: $typesHash"
+
+      - name: Typecheck (Renderer & Electron Main)
+        run: npm run typecheck
+
+      - name: Run unit & component tests
+        run: npm test
+
+      - name: Build production bundle & native Win32 bridge
+        run: npm run build
+
+      - name: Verify build artifacts
+        shell: pwsh
+        run: |
+          $artifacts = @(
+            'native/bin/LiquidBridge.exe',
+            'dist-electron/main.js',
+            'dist-electron/preload.js',
+            'dist/index.html'
+          )
+          foreach ($artifact in $artifacts) {
+            if (-not (Test-Path -LiteralPath $artifact)) {
+              throw "Missing expected build artifact: $artifact"
+            }
+            $item = Get-Item -LiteralPath $artifact
+            if ($item.Length -le 0) {
+              throw "Build artifact is empty: $artifact"
+            }
+            Write-Host ("Verified {0} ({1:N0} bytes)" -f $artifact, $item.Length)
+          }
