@@ -7,6 +7,7 @@ import type {
   DockAppsSnapshot,
   DockPinnedItem,
   HeroClockConfig,
+  InteractiveRect,
   LayoutPreset,
   MediaState,
   PerformanceMode,
@@ -23,6 +24,7 @@ import type {
   WorkspaceRuntimeState,
 } from '../lib/types';
 import { extractDominantColor } from '../lib/color-extract';
+import { parseDominantColorHex } from '../lib/tauri-api';
 import { resolveAutoTheme, sampleImageLuminance } from '../lib/contrast';
 import { resolveRuntimeEcoState } from '../lib/eco';
 import {
@@ -550,7 +552,9 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
   // Click-through tracking
   const hoveredSetRef = useRef<Set<WidgetId>>(new Set());
   const inputFocusedRef = useRef(false);
+  const [inputFocused, setInputFocused] = useState(false);
   const lastIgnoreRef = useRef<boolean | null>(null);
+  const lastReportedRectsRef = useRef<string>('');
 
   const syncIgnoreMouse = useCallback(() => {
     if (!window.liquidAPI) return;
@@ -741,6 +745,11 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
 
   // Extract dominant album color for ambient glass bleed, atmosphere aurora & horizon spectrum
   useEffect(() => {
+    const fastColor = parseDominantColorHex(media?.dominantColorHex);
+    if (fastColor) {
+      setAmbientColor(fastColor.rgb);
+      return;
+    }
     let cancelled = false;
     if (!media?.thumbnailBase64) {
       setAmbientColor(null);
@@ -754,7 +763,7 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
     return () => {
       cancelled = true;
     };
-  }, [media?.thumbnailBase64]);
+  }, [media?.dominantColorHex, media?.thumbnailBase64]);
 
   // Load wallpaper into HTMLImageElement for offscreen luminance sampling
   useEffect(() => {
@@ -864,6 +873,69 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
     },
     [baseLayout, fallbackLayout, workArea, draggingWidget, uiScale],
   );
+
+  // Report interactive hit-test rectangles to Rust WebView2 coordinator
+  useEffect(() => {
+    if (previewMode || typeof window === 'undefined' || !window.liquidAPI?.reportInteractiveRects) {
+      return;
+    }
+
+    const computeAndReport = () => {
+      const reportFn = window.liquidAPI?.reportInteractiveRects;
+      if (!reportFn) return;
+
+      let rects: InteractiveRect[];
+      if (!runtime.studioEnabled) {
+        rects = [];
+      } else if (draggingWidget !== null || dragSessionRef.current !== null || inputFocused) {
+        const vw = Math.max(1, Math.round(window.innerWidth || workArea.width || 1920));
+        const vh = Math.max(1, Math.round(window.innerHeight || workArea.height || 1080));
+        rects = [{ x: 0, y: 0, width: vw, height: vh }];
+      } else {
+        const pad = 6;
+        rects = [];
+        for (const id of WIDGET_IDS) {
+          const pos = getWidgetPosition(id);
+          if (!pos.visible) continue;
+          const scaledDim = getScaledWidgetDimensions(id, uiScale);
+          const x = Math.max(0, Math.round(pos.x - pad));
+          const y = Math.max(0, Math.round(pos.y - pad));
+          const right = Math.round(pos.x + scaledDim.width + pad);
+          const bottom = Math.round(pos.y + scaledDim.height + pad);
+          rects.push({
+            x,
+            y,
+            width: Math.max(0, right - x),
+            height: Math.max(0, bottom - y),
+          });
+        }
+      }
+
+      const serialized = JSON.stringify(rects);
+      if (lastReportedRectsRef.current !== serialized) {
+        lastReportedRectsRef.current = serialized;
+        reportFn('desktop', rects);
+      }
+    };
+
+    computeAndReport();
+    window.addEventListener('resize', computeAndReport);
+    return () => {
+      window.removeEventListener('resize', computeAndReport);
+    };
+  }, [
+    previewMode,
+    runtime.studioEnabled,
+    draggingWidget,
+    inputFocused,
+    getWidgetPosition,
+    uiScale,
+    workArea.width,
+    workArea.height,
+    monitorBounds.width,
+    monitorBounds.height,
+    activeDisplay.scaleFactor,
+  ]);
 
   const islandTheme = useMemo((): ResolvedTheme => {
     if (config.themeMode !== 'auto') return config.themeMode;
@@ -981,6 +1053,7 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
   const handleInputFocusChange = useCallback(
     (focused: boolean) => {
       inputFocusedRef.current = focused;
+      setInputFocused(focused);
       window.liquidAPI?.setFocusable?.('desktop', focused);
       syncIgnoreMouse();
     },

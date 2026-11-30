@@ -7,11 +7,14 @@ import type {
   DockConfig,
   DockPinnedItem,
   DockRunningWindow,
+  InteractiveRect,
   ResolvedTheme,
   SystemControlAction,
   SystemStatusState,
   TelemetryState,
   ToastNotification,
+  TrayIconActionKind,
+  TrayIconItem,
   WallpaperInfo,
   WorkspaceRuntimeState,
 } from '../lib/types';
@@ -209,21 +212,6 @@ const DEMO_RUNNING_WINDOWS: DockRunningWindow[] = [
   },
 ];
 
-const DEMO_EXTRA_PICKABLE_APPS: DockPinnedItem[] = [
-  {
-    id: 'demo-notion',
-    name: 'Notion',
-    targetPath: '%LOCALAPPDATA%\\Programs\\Notion\\Notion.exe',
-    iconKey: 'notion',
-  },
-  {
-    id: 'demo-terminal',
-    name: 'Windows Terminal',
-    targetPath: 'C:\\Program Files\\WindowsApps\\WindowsTerminal\\wt.exe',
-    iconKey: 'terminal',
-  },
-];
-
 function createDemoDockConfig(width: number, height: number): AppConfig {
   return {
     themeMode: 'auto',
@@ -315,6 +303,65 @@ const DEMO_SYSTEM_STATUS: SystemStatusState = {
   brightnessSupported: true,
 };
 
+const DEMO_TRAY_ICONS: TrayIconItem[] = [
+  {
+    id: 'demo:unikey',
+    hwnd: '1001',
+    uId: 1,
+    pid: 1001,
+    processName: 'UniKeyNT',
+    exePath: 'C:\\Tools\\UniKeyNT.exe',
+    title: 'UniKey',
+    tooltip: 'Vietnamese (Telex)',
+    iconDataUrl: null,
+    isPromoted: false,
+    isNative: true,
+    order: 0,
+  },
+  {
+    id: 'demo:discord',
+    hwnd: '1002',
+    uId: 2,
+    pid: 1002,
+    processName: 'Discord',
+    exePath: 'C:\\Users\\Demo\\AppData\\Local\\Discord\\app\\Discord.exe',
+    title: 'Discord',
+    tooltip: 'Discord - Trực tuyến',
+    iconDataUrl: null,
+    isPromoted: false,
+    isNative: true,
+    order: 1,
+  },
+  {
+    id: 'demo:zalo',
+    hwnd: '1003',
+    uId: 3,
+    pid: 1003,
+    processName: 'Zalo',
+    exePath: 'C:\\Users\\Demo\\AppData\\Local\\Programs\\Zalo\\Zalo.exe',
+    title: 'Zalo',
+    tooltip: 'Zalo Desktop',
+    iconDataUrl: null,
+    isPromoted: false,
+    isNative: true,
+    order: 2,
+  },
+  {
+    id: 'demo:security',
+    hwnd: '1004',
+    uId: 4,
+    pid: 1004,
+    processName: 'SecurityHealthSystray',
+    exePath: 'C:\\Windows\\System32\\SecurityHealthSystray.exe',
+    title: 'Windows Security',
+    tooltip: 'Thiết bị được bảo vệ',
+    iconDataUrl: null,
+    isPromoted: true,
+    isNative: true,
+    order: 3,
+  },
+];
+
 const INITIAL_ELECTRON_SYSTEM_STATUS: SystemStatusState = {
   wifiEnabled: true,
   wifiConnected: false,
@@ -370,6 +417,9 @@ export function DockView({ previewMode = false }: DockViewProps) {
       ? { pinned: [], running: [] }
       : { pinned: DEMO_PINNED_APPS, running: DEMO_RUNNING_WINDOWS },
   );
+  const [trayIcons, setTrayIcons] = useState<TrayIconItem[]>(() =>
+    isElectron ? [] : DEMO_TRAY_ICONS,
+  );
   const [systemStatus, setSystemStatus] = useState<SystemStatusState>(() =>
     isElectron ? INITIAL_ELECTRON_SYSTEM_STATUS : DEMO_SYSTEM_STATUS,
   );
@@ -388,16 +438,11 @@ export function DockView({ previewMode = false }: DockViewProps) {
 
   const lastInteractiveRef = useRef<boolean | null>(null);
   const configRef = useRef(config);
-  const dockAppsRef = useRef(dockApps);
   const systemStatusRef = useRef(systemStatus);
 
   useEffect(() => {
     configRef.current = config;
   }, [config]);
-
-  useEffect(() => {
-    dockAppsRef.current = dockApps;
-  }, [dockApps]);
 
   useEffect(() => {
     systemStatusRef.current = systemStatus;
@@ -444,6 +489,9 @@ export function DockView({ previewMode = false }: DockViewProps) {
       if (initial.dockApps) {
         setDockApps(initial.dockApps);
       }
+      if (initial.trayIcons) {
+        setTrayIcons(initial.trayIcons);
+      }
       if (initial.systemStatus) {
         setSystemStatus(initial.systemStatus);
       }
@@ -460,6 +508,7 @@ export function DockView({ previewMode = false }: DockViewProps) {
     });
 
     api.requestDockApps();
+    api.requestTrayIcons?.(false);
     api.requestSystemStatus?.();
 
     const unsubs = [
@@ -468,6 +517,7 @@ export function DockView({ previewMode = false }: DockViewProps) {
       api.onWallpaper((wp) => setWallpaper(wp)),
       api.onRuntime((nextRuntime) => setRuntime(nextRuntime)),
       api.onDockApps((snapshot) => setDockApps(snapshot)),
+      ...(api.onTrayIcons ? [api.onTrayIcons((items) => setTrayIcons(items))] : []),
       api.onTelemetry((data) =>
         setTelemetry((prev) =>
           prev &&
@@ -738,66 +788,6 @@ export function DockView({ previewMode = false }: DockViewProps) {
     [isElectron],
   );
 
-  const handleToggleEco = useCallback(() => {
-    if (isElectron && window.liquidAPI) {
-      void window.liquidAPI.toggleEco();
-      return;
-    }
-    setRuntime((prev) => {
-      const nextMode = prev.effectivePerformanceMode === 'ultraLight' ? 'balanced' : 'ultraLight';
-      return { ...prev, effectivePerformanceMode: nextMode };
-    });
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('liquid:preview-toggle-eco'));
-    }
-  }, [isElectron]);
-
-  const handlePickApp = useCallback(() => {
-    if (isElectron && window.liquidAPI) {
-      void window.liquidAPI.pickDockApp().then((picked) => {
-        if (!picked) return;
-        const currentPinned =
-          configRef.current.dock.pinnedItems.length > 0
-            ? configRef.current.dock.pinnedItems
-            : dockAppsRef.current.pinned;
-        const normTarget = picked.targetPath.trim().toLowerCase();
-        if (currentPinned.some((item) => item.targetPath.trim().toLowerCase() === normTarget)) {
-          return;
-        }
-        const nextPinned = [...currentPinned, picked];
-        const nextDock: DockConfig = { ...configRef.current.dock, pinnedItems: nextPinned };
-        setConfig((prev) => ({ ...prev, dock: nextDock }));
-        void window.liquidAPI?.updateConfig({ dock: nextDock });
-      });
-      return;
-    }
-
-    // Preview mode: pin one of the demo extra apps that isn't pinned yet
-    const currentPinned =
-      configRef.current.dock.pinnedItems.length > 0
-        ? configRef.current.dock.pinnedItems
-        : dockAppsRef.current.pinned;
-    const candidate = DEMO_EXTRA_PICKABLE_APPS.find(
-      (item) =>
-        !currentPinned.some(
-          (p) => p.targetPath.toLowerCase() === item.targetPath.toLowerCase(),
-        ),
-    );
-    if (candidate) {
-      handleUpdateDockConfig({ pinnedItems: [...currentPinned, candidate] });
-    }
-  }, [handleUpdateDockConfig, isElectron]);
-
-  const handleOpenControlCenter = useCallback(() => {
-    if (isElectron && window.liquidAPI) {
-      window.liquidAPI.setIslandExpanded?.(true);
-      return;
-    }
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('liquid:open-settings'));
-    }
-  }, [isElectron]);
-
   const handleSetVolume = useCallback(
     (level?: number, mute?: boolean) => {
       setAudio((prev) => ({
@@ -836,6 +826,10 @@ export function DockView({ previewMode = false }: DockViewProps) {
         Exclude<SystemControlAction, 'setBrightness'>,
         Omit<ToastNotification, 'id'>
       > = {
+        openTrayOverflow: {
+          kind: 'info',
+          title: 'Khay biểu tượng ẩn có trong ứng dụng Windows',
+        },
         peekTaskbar: {
           kind: 'taskbar',
           title: 'Đã hiện tạm Taskbar Windows (8 giây)',
@@ -879,7 +873,45 @@ export function DockView({ previewMode = false }: DockViewProps) {
     [isElectron],
   );
 
+  const handleTrayIconAction = useCallback(
+    (id: string, action: TrayIconActionKind, screenPos?: { x: number; y: number }) => {
+      if (isElectron && window.liquidAPI?.trayIconAction) {
+        window.liquidAPI.trayIconAction(id, action, screenPos);
+        return;
+      }
+      if (typeof window === 'undefined') return;
+      const target = trayIcons.find((item) => item.id === id);
+      const label = target?.title || target?.processName || 'Ứng dụng nền';
+      const actionLabel =
+        action === 'rightClick'
+          ? 'Menu gốc'
+          : action === 'doubleClick'
+            ? 'Kích hoạt nhanh'
+            : action === 'middleClick'
+              ? 'Nhấn chuột giữa'
+              : 'Mở';
+      window.dispatchEvent(
+        new CustomEvent('liquid:preview-toast', {
+          detail: {
+            kind: 'info',
+            title: `${label} (${actionLabel})`,
+            subtitle: target?.tooltip || undefined,
+          } satisfies Omit<ToastNotification, 'id'>,
+        }),
+      );
+    },
+    [isElectron, trayIcons],
+  );
+
+  const handleRefreshTrayIcons = useCallback(() => {
+    if (isElectron && window.liquidAPI?.requestTrayIcons) {
+      window.liquidAPI.requestTrayIcons(true);
+    }
+  }, [isElectron]);
+
   const [dockOverlayOpen, setDockOverlayOpen] = useState(false);
+  const dockRootRef = useRef<HTMLDivElement | null>(null);
+  const lastReportedDockRectsRef = useRef<string>('');
 
   const handlePopoverOpenChange = useCallback(
     (open: boolean) => {
@@ -894,8 +926,6 @@ export function DockView({ previewMode = false }: DockViewProps) {
   const handleLocalPeekChange = useCallback((peeked: boolean) => {
     setRuntime((prev) => (prev.dockPeeked === peeked ? prev : { ...prev, dockPeeked: peeked }));
   }, []);
-
-  const workArea = activeDisplay.workArea;
 
   const monitorSize = useMemo(
     () => ({
@@ -914,15 +944,150 @@ export function DockView({ previewMode = false }: DockViewProps) {
     };
   }, [monitorSize.height, monitorSize.width]);
 
-  // Proportional Laptop Dock Scaling (e.g. 0.84x on 1280x800 150%-DPI laptop display)
-  const dockScale = useMemo(() => {
-    return workArea.width < 1440
-      ? Math.max(0.84, Math.round((workArea.width / 1520) * 100) / 100)
-      : 1;
-  }, [workArea.width]);
+  // Observe interactive Dock bar + open popovers/context menus & report rects to Rust WebView2 coordinator
+  useEffect(() => {
+    if (previewMode || !isElectron || typeof window === 'undefined' || !window.liquidAPI?.reportInteractiveRects) {
+      return;
+    }
+
+    const reportRects = (rects: InteractiveRect[]) => {
+      const reportFn = window.liquidAPI?.reportInteractiveRects;
+      if (!reportFn) return;
+      const serialized = JSON.stringify(rects);
+      if (lastReportedDockRectsRef.current !== serialized) {
+        lastReportedDockRectsRef.current = serialized;
+        reportFn('dock', rects);
+      }
+    };
+
+    if (visibilityState !== 'visible') {
+      reportRects([]);
+      return;
+    }
+
+    const POPOVER_SELECTOR =
+      '[data-dock-tray-popover="true"], [data-dock-tray-overflow-popover="true"], [data-dock-window-switcher="true"], [data-dock-context-menu="true"]';
+
+    const measureDock = () => {
+      const root = dockRootRef.current;
+      const rects: InteractiveRect[] = [];
+
+      const barEl = root?.querySelector<HTMLElement>('.liquid-dock-capsule');
+      const barRect = barEl?.getBoundingClientRect();
+      if (barRect && barRect.width > 0 && barRect.height > 0) {
+        const padX = 6;
+        const padTop = 24; // Cosine magnification lift headroom
+        const padBottom = 6;
+        const x = Math.max(0, Math.round(barRect.left - padX));
+        const y = Math.max(0, Math.round(barRect.top - padTop));
+        const right = Math.round(barRect.right + padX);
+        const bottom = Math.round(barRect.bottom + padBottom);
+        rects.push({
+          x,
+          y,
+          width: Math.max(0, right - x),
+          height: Math.max(0, bottom - y),
+        });
+      } else {
+        const vw = Math.max(1, Math.round(window.innerWidth || monitorSize.width || 1600));
+        const vh = Math.max(1, Math.round(window.innerHeight || 340));
+        const estW = Math.min(vw - 24, 720);
+        const estH = Math.min(vh, 88);
+        rects.push({
+          x: Math.max(0, Math.round((vw - estW) / 2)),
+          y: Math.max(0, vh - estH),
+          width: estW,
+          height: estH,
+        });
+      }
+
+      const popoverEls = root?.querySelectorAll<HTMLElement>(POPOVER_SELECTOR);
+      if (popoverEls && popoverEls.length > 0) {
+        popoverEls.forEach((popEl) => {
+          const popRect = popEl.getBoundingClientRect();
+          if (popRect.width > 0 && popRect.height > 0) {
+            const pad = 6;
+            const px = Math.max(0, Math.round(popRect.left - pad));
+            const py = Math.max(0, Math.round(popRect.top - pad));
+            const pr = Math.round(popRect.right + pad);
+            const pb = Math.round(popRect.bottom + pad);
+            rects.push({
+              x: px,
+              y: py,
+              width: Math.max(0, pr - px),
+              height: Math.max(0, pb - py),
+            });
+          } else {
+            const vw = Math.max(1, Math.round(window.innerWidth || monitorSize.width || 1600));
+            const vh = Math.max(1, Math.round(window.innerHeight || 340));
+            rects.push({
+              x: Math.max(0, vw - 332),
+              y: Math.max(0, vh - 324),
+              width: Math.min(vw, 324),
+              height: Math.min(vh, 252),
+            });
+          }
+        });
+      }
+
+      reportRects(rects);
+    };
+
+    const resizeObs =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => measureDock()) : null;
+
+    const refreshObservedElements = () => {
+      if (!resizeObs) return;
+      resizeObs.disconnect();
+      const root = dockRootRef.current;
+      if (!root) return;
+      resizeObs.observe(root);
+      const barEl = root.querySelector<HTMLElement>('.liquid-dock-capsule');
+      if (barEl) {
+        resizeObs.observe(barEl);
+      }
+      root.querySelectorAll<HTMLElement>(POPOVER_SELECTOR).forEach((el) => {
+        resizeObs.observe(el);
+      });
+    };
+
+    refreshObservedElements();
+    measureDock();
+
+    const mutationObs =
+      typeof MutationObserver !== 'undefined' && dockRootRef.current
+        ? new MutationObserver(() => {
+            refreshObservedElements();
+            measureDock();
+          })
+        : null;
+    if (mutationObs && dockRootRef.current) {
+      mutationObs.observe(dockRootRef.current, { childList: true, subtree: true });
+    }
+
+    window.addEventListener('resize', measureDock);
+    return () => {
+      mutationObs?.disconnect();
+      resizeObs?.disconnect();
+      window.removeEventListener('resize', measureDock);
+    };
+  }, [
+    previewMode,
+    isElectron,
+    visibilityState,
+    dockOverlayOpen,
+    dockApps.pinned.length,
+    dockApps.running.length,
+    config.dock.pinnedItems.length,
+    config.dock.showRunningApps,
+    config.dock.groupWindows,
+    monitorSize.width,
+    monitorSize.height,
+  ]);
 
   return (
     <div
+      ref={dockRootRef}
       className="relative w-full h-full overflow-visible pointer-events-none"
       style={{ background: 'transparent' }}
     >
@@ -936,14 +1101,11 @@ export function DockView({ previewMode = false }: DockViewProps) {
       )}
       <div
         className="relative z-10 w-full h-full flex items-end justify-center pointer-events-none"
-        style={{
-          transform: dockScale === 1 ? undefined : `scale(${dockScale})`,
-          transformOrigin: 'bottom center',
-        }}
       >
         <LiquidGlassDock
           config={config}
           dockApps={dockApps}
+          trayIcons={trayIcons}
           runtime={runtime}
           theme={resolvedTheme}
           wallpaperUrl={wallpaper?.url ?? null}
@@ -956,11 +1118,10 @@ export function DockView({ previewMode = false }: DockViewProps) {
           audio={audio}
           telemetry={telemetry}
           onDockAction={handleDockAction}
+          onTrayIconAction={handleTrayIconAction}
+          onRefreshTrayIcons={handleRefreshTrayIcons}
           onUpdateDockConfig={handleUpdateDockConfig}
           onApplyScene={handleApplyScene}
-          onToggleEco={handleToggleEco}
-          onPickApp={handlePickApp}
-          onOpenControlCenter={handleOpenControlCenter}
           onSetVolume={handleSetVolume}
           onSystemControl={handleSystemControl}
           onPopoverOpenChange={handlePopoverOpenChange}

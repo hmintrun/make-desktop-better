@@ -120,6 +120,8 @@ $cscArgs = @(
     "/r:System.Drawing.dll",
     "/r:System.Management.dll",
     "/r:System.Web.Extensions.dll",
+    ("/r:" + (Join-Path $fxDir "WPF\UIAutomationClient.dll")),
+    ("/r:" + (Join-Path $fxDir "WPF\UIAutomationTypes.dll")),
     ("/r:" + (Join-Path $fxDir "System.Runtime.WindowsRuntime.dll")),
     ("/r:" + (Resolve-FxDll "System.Runtime.dll")),
     ("/r:" + (Resolve-FxDll "System.Threading.Tasks.dll")),

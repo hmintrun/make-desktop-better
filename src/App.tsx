@@ -7,6 +7,16 @@ type AppRoute = 'desktop' | 'island' | 'dock' | 'preview';
 
 function resolveRoute(): AppRoute {
   if (typeof window === 'undefined') return 'desktop';
+  const injectedRoute = (window as Window & { __LIQUID_ROUTE__?: string }).__LIQUID_ROUTE__;
+  if (
+    injectedRoute === 'island' ||
+    injectedRoute === 'dock' ||
+    injectedRoute === 'preview' ||
+    injectedRoute === 'desktop'
+  ) {
+    return injectedRoute;
+  }
+
   const hash = window.location.hash.toLowerCase();
   const search = new URLSearchParams(window.location.search);
 

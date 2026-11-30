@@ -8,9 +8,9 @@ import {
   screen,
   shell,
 } from 'electron';
+import type { IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import { spawn } from 'child_process';
 import * as fs from 'fs';
-import * as http from 'http';
 import * as path from 'path';
 import type {
   AppConfig,
@@ -45,7 +45,9 @@ import {
 } from './store';
 import { TrayManager } from './tray';
 import { WallpaperManager } from './wallpaper';
-import { WeatherService } from './weather';
+import { makeCityKey, WeatherService } from './weather';
+import { isTrustedRendererUrl, selectRendererTarget, type RendererTarget } from './renderer-target';
+import { acquireStudioLock } from './runtime-lock';
 
 const ISLAND_WIDTH = 520;
 const ISLAND_HEIGHT = 380;
@@ -65,9 +67,9 @@ const DOCK_MAX_WIDTH = 1760;
 const DOCK_HEIGHT = 340;
 const DOCK_OBSTRUCTION_ZONE_WIDTH = 1120;
 const DOCK_OBSTRUCTION_ZONE_HEIGHT = 76;
-const DOCK_EDGE_TRIGGER_BOTTOM_PX = 5;
+const DOCK_EDGE_TRIGGER_BOTTOM_PX = 20;
 const DOCK_EDGE_DWELL_MS = 120;
-const DOCK_EDGE_MAX_DRIFT_X = 64;
+const DOCK_EDGE_MAX_DRIFT_X = 96;
 const DOCK_PEEK_CORRIDOR_HEIGHT = 118;
 const DOCK_PEEK_LEAVE_DELAY_MS = 380;
 const DOCK_POLL_INTERVAL_MS = 50;
@@ -114,6 +116,8 @@ let latestMedia: MediaState | null = null;
 let latestTelemetry: TelemetryState | null = null;
 let latestAudio: AudioSpectrumState | null = null;
 let latestWeather: WeatherState | null = null;
+let latestWeatherCity: string | null = null;
+let weatherRequestVersion = 0;
 let latestDockApps: DockAppsSnapshot = createEmptyDockAppsSnapshot();
 let latestSystemStatus: SystemStatusState | null = null;
 
@@ -1067,31 +1071,21 @@ function switchMonitor(displayId: number): void {
 }
 
 async function refreshWeatherData(force = false): Promise<void> {
-  const cfg = store.getConfig();
-  const weather = await weatherService.getWeather(cfg.city, force);
-  if (weather) {
+  const version = ++weatherRequestVersion;
+  const city = store.getConfig().city;
+  const key = makeCityKey(city);
+  if (key !== latestWeatherCity) {
+    latestWeatherCity = key;
+    if (latestWeather) {
+      latestWeather = null;
+      broadcast('weather:changed', null);
+    }
+  }
+  const weather = await weatherService.getWeather(city, force);
+  if (weather && version === weatherRequestVersion && key === makeCityKey(store.getConfig().city)) {
     latestWeather = weather;
     broadcast('weather:changed', weather);
   }
-}
-
-function probeDevServer(urlStr: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    try {
-      const req = http.request(urlStr, { method: 'HEAD', timeout: 300 }, (res) => {
-        res.resume();
-        resolve(typeof res.statusCode === 'number' && res.statusCode < 500);
-      });
-      req.on('timeout', () => {
-        req.destroy();
-        resolve(false);
-      });
-      req.on('error', () => resolve(false));
-      req.end();
-    } catch {
-      resolve(false);
-    }
-  });
 }
 
 function findBuiltIndexHtml(): string | null {
@@ -1108,53 +1102,13 @@ function findBuiltIndexHtml(): string | null {
   return null;
 }
 
-type RendererTarget =
-  | { kind: 'url'; baseUrl: string }
-  | { kind: 'file'; filePath: string };
-
-async function resolveRendererTarget(): Promise<RendererTarget> {
-  const envUrl = process.env.VITE_DEV_SERVER_URL?.trim();
-  if (envUrl) {
-    return { kind: 'url', baseUrl: envUrl.replace(/\/+$/, '') };
-  }
-
-  const builtHtml = findBuiltIndexHtml();
-  if (app.isPackaged && builtHtml) {
-    return { kind: 'file', filePath: builtHtml };
-  }
-
-  if (!app.isPackaged) {
-    const viteRunning = await probeDevServer('http://127.0.0.1:5173');
-    if (viteRunning) {
-      return { kind: 'url', baseUrl: 'http://localhost:5173' };
-    }
-    if (builtHtml) {
-      return { kind: 'file', filePath: builtHtml };
-    }
-    return { kind: 'url', baseUrl: 'http://localhost:5173' };
-  }
-
-  return builtHtml
-    ? { kind: 'file', filePath: builtHtml }
-    : { kind: 'url', baseUrl: 'http://localhost:5173' };
-}
-
 function hardenWindowWebContents(win: BrowserWindow, target: RendererTarget): void {
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  win.webContents.on('will-navigate', (event, navigationUrl) => {
-    try {
-      if (target.kind === 'url') {
-        const allowedOrigin = new URL(target.baseUrl).origin;
-        if (new URL(navigationUrl).origin === allowedOrigin) {
-          return;
-        }
-      } else if (new URL(navigationUrl).protocol === 'file:') {
-        return;
-      }
-    } catch {
-      // Block malformed navigation URLs below
-    }
-    event.preventDefault();
+  win.webContents.on('will-frame-navigate', (event) => {
+    if (!event.isMainFrame || !isTrustedRendererUrl(target, event.url)) event.preventDefault();
+  });
+  win.webContents.on('will-redirect', (event) => {
+    if (!event.isMainFrame || !isTrustedRendererUrl(target, event.url)) event.preventDefault();
   });
 }
 
@@ -1264,10 +1218,7 @@ function handleApplyConfigSideEffects(prevConfig: AppConfig, updated: AppConfig)
     syncAudioStreamState();
   }
 
-  if (
-    currentCfg.city.lat !== prevConfig.city.lat ||
-    currentCfg.city.lon !== prevConfig.city.lon
-  ) {
+  if (makeCityKey(currentCfg.city) !== makeCityKey(prevConfig.city)) {
     void refreshWeatherData(true);
   }
 }
@@ -1485,8 +1436,38 @@ function createWindows(activeDisplay: DisplayInfo, target: RendererTarget): void
   }
 }
 
+function isTrustedIpcSender(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
+  const target = cachedRendererTarget;
+  const frame = event.senderFrame;
+  return Boolean(
+    target && frame && frame === event.sender.mainFrame &&
+    [desktopWindow, islandWindow, dockWindow].some(
+      (win) => win && !win.isDestroyed() && win.webContents === event.sender
+    ) && isTrustedRendererUrl(target, frame.url)
+  );
+}
+
+function handleStudioIpc<Args extends unknown[], Result>(
+  channel: string,
+  handler: (event: IpcMainInvokeEvent, ...args: Args) => Result
+): void {
+  ipcMain.handle(channel, (event, ...args: Args) => {
+    if (!isTrustedIpcSender(event)) throw new Error('Untrusted desktop IPC sender');
+    return handler(event, ...args);
+  });
+}
+
+function onStudioIpc<Args extends unknown[]>(
+  channel: string,
+  handler: (event: IpcMainEvent, ...args: Args) => void
+): void {
+  ipcMain.on(channel, (event, ...args: Args) => {
+    if (isTrustedIpcSender(event)) handler(event, ...args);
+  });
+}
+
 function registerIpcHandlers(): void {
-  ipcMain.handle('state:get-initial', (): InitialStatePayload => {
+  handleStudioIpc('state:get-initial', (): InitialStatePayload => {
     const rawActive = getActiveDisplayInfo();
     const cfg = store.getConfig();
     store.ensureDisplayLayout(String(rawActive.id), getEffectiveWorkArea(rawActive, cfg));
@@ -1500,7 +1481,7 @@ function registerIpcHandlers(): void {
       media: latestMedia,
       telemetry: latestTelemetry,
       audio: latestAudio,
-      weather: latestWeather ?? weatherService.getCached(),
+      weather: latestWeather,
       pomodoro: store.getPomodoro(),
       islandAutoHide: getIslandAutoHideState(),
       runtime: ecoManager.getState(),
@@ -1509,14 +1490,14 @@ function registerIpcHandlers(): void {
     };
   });
 
-  ipcMain.handle('config:update', (_event, patch: Partial<AppConfig>): AppConfig => {
+  handleStudioIpc('config:update', (_event, patch: Partial<AppConfig>): AppConfig => {
     const prevConfig = store.getConfig();
     const updated = store.updateConfig(patch);
     handleApplyConfigSideEffects(prevConfig, updated);
     return store.getConfig();
   });
 
-  ipcMain.handle(
+  handleStudioIpc(
     'widget:update-position',
     (
       _event,
@@ -1538,7 +1519,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('layout:reset', (_event, preset?: LayoutPreset): AppConfig => {
+  handleStudioIpc('layout:reset', (_event, preset?: LayoutPreset): AppConfig => {
     const activeDisplay = getActiveDisplayInfo();
     const updated = store.resetLayout(
       String(activeDisplay.id),
@@ -1549,11 +1530,11 @@ function registerIpcHandlers(): void {
     return updated;
   });
 
-  ipcMain.handle('scene:apply', (_event, scene: BuiltinSceneId): AppConfig => {
+  handleStudioIpc('scene:apply', (_event, scene: BuiltinSceneId): AppConfig => {
     return handleApplyScene(scene);
   });
 
-  ipcMain.handle('dock:pick-app', async (): Promise<DockPinnedItem | null> => {
+  handleStudioIpc('dock:pick-app', async (): Promise<DockPinnedItem | null> => {
     const parentWin =
       islandWindow && !islandWindow.isDestroyed() && islandWindow.isVisible()
         ? islandWindow
@@ -1583,27 +1564,27 @@ function registerIpcHandlers(): void {
     };
   });
 
-  ipcMain.handle('taskbar:restore', async (): Promise<void> => {
+  handleStudioIpc('taskbar:restore', async (): Promise<void> => {
     handleRestoreTaskbar();
   });
 
-  ipcMain.handle('studio:toggle', async (): Promise<boolean> => {
+  handleStudioIpc('studio:toggle', async (): Promise<boolean> => {
     return handleToggleStudio();
   });
 
-  ipcMain.handle('eco:toggle', async (): Promise<PerformanceMode> => {
+  handleStudioIpc('eco:toggle', async (): Promise<PerformanceMode> => {
     return handleToggleEco();
   });
 
-  ipcMain.handle('monitor:switch', (_event, displayId: number): void => {
+  handleStudioIpc('monitor:switch', (_event, displayId: number): void => {
     switchMonitor(displayId);
   });
 
-  ipcMain.handle('weather:search-city', (_event, query: string) => {
+  handleStudioIpc('weather:search-city', (_event, query: string) => {
     return weatherService.searchCity(query);
   });
 
-  ipcMain.handle(
+  handleStudioIpc(
     'weather:select-city',
     async (
       _event,
@@ -1617,26 +1598,26 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('weather:refresh', async (): Promise<void> => {
+  handleStudioIpc('weather:refresh', async (): Promise<void> => {
     await refreshWeatherData(true);
   });
 
-  ipcMain.on(
+  onStudioIpc(
     'media:action',
     (_event, action: 'playPause' | 'next' | 'prev' | 'seek', positionSec?: number) => {
       bridge.sendMediaAction(action, positionSec);
     }
   );
 
-  ipcMain.on('audio:set-volume', (_event, level?: number, mute?: boolean) => {
+  onStudioIpc('audio:set-volume', (_event, level?: number, mute?: boolean) => {
     bridge.sendVolume(level, mute);
   });
 
-  ipcMain.on('processes:request', () => {
+  onStudioIpc('processes:request', () => {
     bridge.requestProcesses();
   });
 
-  ipcMain.on(
+  onStudioIpc(
     'dock:action',
     (
       _event,
@@ -1669,11 +1650,11 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.on('dock:request-apps', () => {
+  onStudioIpc('dock:request-apps', () => {
     bridge.requestDockApps();
   });
 
-  ipcMain.on('dock:set-popover-open', (_event, open: boolean) => {
+  onStudioIpc('dock:set-popover-open', (_event, open: boolean) => {
     const nextOpen = Boolean(open);
     if (dockPopoverOpen === nextOpen) return;
     dockPopoverOpen = nextOpen;
@@ -1688,7 +1669,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.on(
+  onStudioIpc(
     'system:control',
     (_event, action: SystemControlAction, value?: number) => {
       bridge.systemControl(action, value);
@@ -1702,11 +1683,11 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.on('system:request-status', () => {
+  onStudioIpc('system:request-status', () => {
     bridge.requestSystemStatus();
   });
 
-  ipcMain.on(
+  onStudioIpc(
     'window:set-ignore-mouse',
     (_event, windowKind: WindowKind, ignore: boolean) => {
       const targetWin = getTargetWindow(windowKind);
@@ -1727,7 +1708,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.on('island:set-expanded', (event, expanded: boolean) => {
+  onStudioIpc('island:set-expanded', (event, expanded: boolean) => {
     const nextExpanded = Boolean(expanded);
     if (
       nextExpanded &&
@@ -1751,7 +1732,7 @@ function registerIpcHandlers(): void {
     syncAudioStreamState();
   });
 
-  ipcMain.on(
+  onStudioIpc(
     'window:set-focusable',
     (_event, windowKind: WindowKind, focusable: boolean) => {
       const targetWin = getTargetWindow(windowKind);
@@ -1799,12 +1780,12 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.on('pomodoro:update', (_event, nextState: PomodoroState) => {
+  onStudioIpc('pomodoro:update', (_event, nextState: PomodoroState) => {
     const saved = store.savePomodoro(nextState);
     broadcast('pomodoro:changed', saved);
   });
 
-  ipcMain.on('app:open-spotify', () => {
+  onStudioIpc('app:open-spotify', () => {
     const appData = process.env.APPDATA || app.getPath('appData');
     const spotifyExe = path.join(appData, 'Spotify', 'Spotify.exe');
     if (fs.existsSync(spotifyExe)) {
@@ -1823,7 +1804,7 @@ function registerIpcHandlers(): void {
     void shell.openExternal('spotify:');
   });
 
-  ipcMain.on('app:open-external', (_event, rawUrl: string) => {
+  onStudioIpc('app:open-external', (_event, rawUrl: string) => {
     if (typeof rawUrl !== 'string') return;
     const trimmed = rawUrl.trim();
     if (!trimmed || trimmed.length > 2048 || /[\r\n\0]/.test(trimmed)) return;
@@ -1860,7 +1841,7 @@ function registerGlobalShortcuts(): void {
 
 if (gotSingleInstanceLock) {
   app.on('second-instance', () => {
-    openControlCenter();
+    if (store) openControlCenter();
   });
 
   app.on('window-all-closed', () => {
@@ -1901,6 +1882,11 @@ if (gotSingleInstanceLock) {
   });
 
   void app.whenReady().then(async () => {
+    cachedRendererTarget = selectRendererTarget(
+      app.isPackaged, app.commandLine.hasSwitch('liquid-dev'), findBuiltIndexHtml()
+    );
+    await acquireStudioLock(app.getPath('userData'));
+    if (isQuitting) return;
     store = new ConfigStore();
     const initialCfg = store.getConfig();
     if (initialCfg.eco.performanceMode !== 'ultraLight') {
@@ -2142,7 +2128,6 @@ if (gotSingleInstanceLock) {
     ecoManager.start();
     trayManager.init(store.getConfig(), initialDisplays, initialActiveDisplay);
 
-    cachedRendererTarget = await resolveRendererTarget();
     createWindows(rawActiveDisplay, cachedRendererTarget);
     bridge.start();
 
@@ -2161,5 +2146,13 @@ if (gotSingleInstanceLock) {
     screen.on('display-metrics-changed', () => {
       refreshDisplaysAndLayouts();
     });
+  }).catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    const anotherRuntime = code === 'EADDRINUSE' || code === 'EBUSY' || code === 'EACCES';
+    dialog.showErrorBox('Liquid Desktop Studio', anotherRuntime
+      ? 'Một phiên Liquid Desktop Studio đang giữ dữ liệu. Hãy đóng phiên đó trước khi mở lại.'
+      : message);
+    app.quit();
   });
 }

@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "rust/crates/liquid-core",
+    "rust/crates/liquid-media-telem",
+    "rust/crates/liquid-desktop-win32",
+    "src-tauri",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -94,7 +94,7 @@ if ($existing.Count -gt 0) {
         Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
     }
 
-    $bridgeWaitDeadline = [DateTime]::UtcNow.AddMilliseconds(350)
+    $bridgeWaitDeadline = [DateTime]::UtcNow.AddSeconds(4)
     while ([DateTime]::UtcNow -lt $bridgeWaitDeadline) {
         $remainingBridge = @(Get-StudioProcesses | Where-Object { $_.Name -eq 'LiquidBridge.exe' })
         if ($remainingBridge.Count -eq 0) {
@@ -103,15 +103,15 @@ if ($existing.Count -gt 0) {
         Start-Sleep -Milliseconds 50
     }
 
-    foreach ($proc in @(Get-StudioProcesses)) {
-        Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+    if (@(Get-StudioProcesses | Where-Object { $_.Name -eq 'LiquidBridge.exe' }).Count -gt 0) {
+        throw 'LiquidBridge is still restoring the Windows taskbar. Wait for it to finish before restarting.'
     }
 }
 
 $releaseDeadline = [DateTime]::UtcNow.AddMilliseconds(1500)
 while ($true) {
     $remaining = @(Get-StudioProcesses)
-    foreach ($proc in $remaining) {
+    foreach ($proc in @($remaining | Where-Object { $_.Name -ne 'LiquidBridge.exe' })) {
         Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
     }
 
@@ -121,7 +121,7 @@ while ($true) {
     }
 
     if ([DateTime]::UtcNow -ge $releaseDeadline) {
-        break
+        throw 'The previous Studio process has not released its lock.'
     }
 
     Start-Sleep -Milliseconds 75
@@ -139,26 +139,19 @@ if ($StopOnly) {
 $electronExe = Join-Path $rootDir 'node_modules\electron\dist\electron.exe'
 $packagedExe = Join-Path $rootDir 'LiquidDesktopStudio.exe'
 
-if (Test-Path -LiteralPath $electronExe) {
-    $bridgeExe = Join-Path $rootDir 'native\bin\LiquidBridge.exe'
-    $mainJs = Join-Path $rootDir 'dist-electron\main.js'
-    $rendererHtml = Join-Path $rootDir 'dist\index.html'
-
-    if (-not (Test-Path -LiteralPath $bridgeExe) -or
-        -not (Test-Path -LiteralPath $mainJs) -or
-        -not (Test-Path -LiteralPath $rendererHtml)) {
-        Write-Host "[Liquid Desktop Studio] First-run or missing build artifacts detected. Building studio..."
-        Push-Location -LiteralPath $rootDir
-        try {
-            $npmCmd = if (Get-Command 'npm.cmd' -ErrorAction SilentlyContinue) { 'npm.cmd' } else { 'npm' }
-            & $npmCmd run build
-            if ($LASTEXITCODE -ne 0) {
-                Write-Error "Build failed with exit code $LASTEXITCODE."
-                exit $LASTEXITCODE
-            }
-        } finally {
-            Pop-Location
+if (Test-Path -LiteralPath (Join-Path $rootDir 'node_modules\electron\package.json')) {
+    Push-Location -LiteralPath $rootDir
+    try {
+        $npmCmd = if (Get-Command 'npm.cmd' -ErrorAction SilentlyContinue) { 'npm.cmd' } else { 'npm' }
+        & $npmCmd run build
+        if ($LASTEXITCODE -ne 0) {
+            throw "Build failed with exit code $LASTEXITCODE."
         }
+    } finally {
+        Pop-Location
+    }
+    if (-not (Test-Path -LiteralPath $electronExe)) {
+        throw "Electron executable not found after build: $electronExe"
     }
 
     $targetExe = $electronExe

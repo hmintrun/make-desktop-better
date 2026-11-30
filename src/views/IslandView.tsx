@@ -4,6 +4,7 @@ import type {
   AudioSpectrumState,
   CityResult,
   DisplayInfo,
+  InteractiveRect,
   IslandAutoHideState,
   LayoutPreset,
   MediaState,
@@ -19,6 +20,7 @@ import type {
   WorkspaceRuntimeState,
 } from '../lib/types';
 import { extractDominantColor } from '../lib/color-extract';
+import { parseDominantColorHex } from '../lib/tauri-api';
 import { resolveAutoTheme, sampleImageLuminance } from '../lib/contrast';
 import { resolveRuntimeEcoState } from '../lib/eco';
 import {
@@ -26,6 +28,7 @@ import {
   WIDGET_IDS,
   getDefaultLayout,
   getIslandUiScale,
+  resolveIslandVisibilityState,
 } from '../lib/layout-utils';
 import { tickPomodoro } from '../lib/pomodoro';
 import { DEFAULT_COUNTDOWNS, SCENE_PRESETS } from '../lib/scenes';
@@ -130,6 +133,9 @@ export function IslandView() {
     return maybeDemoRuntime ?? DEFAULT_RUNTIME;
   });
   const [externalToast, setExternalToast] = useState<ToastNotification | null>(null);
+  const [islandExpanded, setIslandExpanded] = useState(false);
+  const islandRootRef = useRef<HTMLDivElement | null>(null);
+  const lastReportedIslandRectsRef = useRef<string>('');
 
   const localToastIdRef = useRef(1);
   const pushLocalToast = useCallback(
@@ -309,6 +315,11 @@ export function IslandView() {
 
   // Extract album dominant color
   useEffect(() => {
+    const fastColor = parseDominantColorHex(media?.dominantColorHex);
+    if (fastColor) {
+      setAmbientColor(fastColor.rgb);
+      return;
+    }
     let cancelled = false;
     if (!media?.thumbnailBase64) {
       setAmbientColor(null);
@@ -322,7 +333,7 @@ export function IslandView() {
     return () => {
       cancelled = true;
     };
-  }, [media?.thumbnailBase64]);
+  }, [media?.dominantColorHex, media?.thumbnailBase64]);
 
   // Sample wallpaper top-center luminance for Auto theme
   useEffect(() => {
@@ -385,6 +396,7 @@ export function IslandView() {
   }, []);
 
   const handleExpandedChange = useCallback((expanded: boolean) => {
+    setIslandExpanded(expanded);
     window.liquidAPI?.setIslandExpanded?.(expanded);
   }, []);
 
@@ -646,8 +658,111 @@ export function IslandView() {
     return getIslandUiScale(wa.width, wa.height);
   }, [activeDisplay?.workArea.width, activeDisplay?.workArea.height]);
 
+  // Observe interactive Dynamic Island surface & report hit-test rects to Rust WebView2 coordinator
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.liquidAPI?.reportInteractiveRects) {
+      return;
+    }
+
+    const visibility = resolveIslandVisibilityState(
+      config.islandMode,
+      islandAutoHide.obstructed,
+      islandAutoHide.peeked,
+      islandExpanded,
+    );
+
+    const reportRects = (rects: InteractiveRect[]) => {
+      const reportFn = window.liquidAPI?.reportInteractiveRects;
+      if (!reportFn) return;
+      const serialized = JSON.stringify(rects);
+      if (lastReportedIslandRectsRef.current !== serialized) {
+        lastReportedIslandRectsRef.current = serialized;
+        reportFn('island', rects);
+      }
+    };
+
+    if ((!runtime.studioEnabled && !islandExpanded) || visibility !== 'visible') {
+      reportRects([]);
+      return;
+    }
+
+    if (islandExpanded) {
+      const sendFullViewport = () => {
+        const vw = Math.max(1, Math.round(window.innerWidth || 520));
+        const vh = Math.max(1, Math.round(window.innerHeight || 380));
+        reportRects([{ x: 0, y: 0, width: vw, height: vh }]);
+      };
+      sendFullViewport();
+      window.addEventListener('resize', sendFullViewport);
+      return () => {
+        window.removeEventListener('resize', sendFullViewport);
+      };
+    }
+
+    const measurePill = () => {
+      const root = islandRootRef.current;
+      const pillEl = root?.querySelector<HTMLElement>('.relative.z-10');
+      const rawRect = pillEl?.getBoundingClientRect();
+      if (rawRect && rawRect.width > 0 && rawRect.height > 0) {
+        const pad = 4;
+        const x = Math.max(0, Math.round(rawRect.left - pad));
+        const y = Math.max(0, Math.round(rawRect.top - pad));
+        const right = Math.round(rawRect.right + pad);
+        const bottom = Math.round(rawRect.bottom + pad);
+        reportRects([
+          {
+            x,
+            y,
+            width: Math.max(0, right - x),
+            height: Math.max(0, bottom - y),
+          },
+        ]);
+        return;
+      }
+
+      const vw = Math.max(1, Math.round(window.innerWidth || 520));
+      const pillW = Math.round(248 * islandScale);
+      const pillH = Math.round(46 * islandScale);
+      reportRects([
+        {
+          x: Math.max(0, Math.round((vw - pillW) / 2)),
+          y: Math.max(0, Math.round(4 * islandScale)),
+          width: pillW,
+          height: pillH,
+        },
+      ]);
+    };
+
+    measurePill();
+
+    const root = islandRootRef.current;
+    const pillEl = root?.querySelector<HTMLElement>('.relative.z-10');
+    const resizeObs =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => measurePill()) : null;
+    if (resizeObs && pillEl) {
+      resizeObs.observe(pillEl);
+    }
+    if (resizeObs && root) {
+      resizeObs.observe(root);
+    }
+
+    window.addEventListener('resize', measurePill);
+    return () => {
+      resizeObs?.disconnect();
+      window.removeEventListener('resize', measurePill);
+    };
+  }, [
+    islandExpanded,
+    config.islandMode,
+    islandAutoHide.obstructed,
+    islandAutoHide.peeked,
+    runtime.studioEnabled,
+    islandScale,
+  ]);
+
   return (
     <div
+      ref={islandRootRef}
       className="w-full h-full overflow-hidden"
       style={{ background: 'transparent' }}
     >

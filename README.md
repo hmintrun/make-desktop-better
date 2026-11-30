@@ -8,7 +8,7 @@
 
 [![CI](https://github.com/hmintrun/make-desktop-better/actions/workflows/ci.yml/badge.svg)](https://github.com/hmintrun/make-desktop-better/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011-0078D4?style=flat-square&logo=windows11&logoColor=white)](https://www.microsoft.com/windows)
-[![Electron](https://img.shields.io/badge/Electron-38-47848F?style=flat-square&logo=electron&logoColor=white)](https://www.electronjs.org/)
+[![Electron](https://img.shields.io/badge/Electron-45-47848F?style=flat-square&logo=electron&logoColor=white)](https://www.electronjs.org/)
 [![React](https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=0B1220)](https://react.dev/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10B981?style=flat-square)](./LICENSE)
@@ -164,7 +164,7 @@ flowchart LR
 ### Prerequisites
 
 - **OS**: Windows 11 x64 *(Windows 10 22H2 x64 also supported for core widgets and Dock)*
-- **Node.js**: `v20.0+` (`v22 LTS` recommended) and `npm`
+- **Node.js**: `v22.12+` and `npm`
 - **Compiler**: Built-in Windows `.NET Framework 4.x` (`csc.exe` ships pre-installed with Windows—no Visual Studio or external SDK required)
 
 ### Installation & Launch
@@ -202,6 +202,9 @@ npm run stop
 | `npm run build:renderer` | Builds the React 19 + Tailwind CSS v4 renderer bundle with Vite. |
 | `npm run typecheck` | Runs strict `--noEmit` TypeScript verification across both renderer and Electron main configs. |
 | `npm test` | Executes the Vitest + React Testing Library unit and component test suite. |
+| `npm run build:rust` | Builds the shared renderer and the Tauri release executable. Requires a Rust toolchain targeting Windows, a compatible Windows linker, and WebView2. |
+| `npm run launch:rust` / `npm run stop:rust` | Starts the current Tauri build in the background or stops it and allows the taskbar recovery helper to finish. |
+| `cargo test --workspace --locked` | Runs the Tauri and Rust crate tests. Build the renderer first with `npm run build:renderer`. |
 
 ---
 

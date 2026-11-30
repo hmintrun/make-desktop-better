@@ -1,13 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
-  Bell,
   Bluetooth,
   Cable,
-  ChevronUp,
   ExternalLink,
-  Settings,
-  SlidersHorizontal,
   Sun,
   Volume1,
   Volume2,
@@ -92,16 +88,10 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
   );
 
   const wifiActive = systemStatus.wifiEnabled && systemStatus.wifiConnected;
-  const ethernetOnly = systemStatus.ethernetConnected && !systemStatus.wifiConnected;
+  const ethernetOnly = systemStatus.ethernetConnected && !wifiActive;
   const networkConnected = wifiActive || systemStatus.ethernetConnected;
-  const wifiStatusLabel =
-    systemStatus.wifiSsid ||
-    (systemStatus.wifiConnected
-      ? 'Đã kết nối'
-      : systemStatus.ethernetConnected
-        ? 'Mạng dây'
-        : 'Chưa kết nối');
-  const wifiBadge = systemStatus.wifiConnected
+  const wifiStatusLabel = wifiActive ? systemStatus.wifiSsid || 'Đã kết nối' : ethernetOnly ? 'Mạng dây' : 'Chưa kết nối';
+  const wifiBadge = wifiActive
     ? `${Math.round(Math.min(100, Math.max(0, systemStatus.wifiSignal)))}%`
     : systemStatus.ethernetConnected
       ? 'LAN'
@@ -140,6 +130,11 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
     : 'bg-white/[0.07] border-white/[0.12]';
 
   const mutedTextClass = isLight ? 'text-slate-600' : 'text-slate-300/75';
+  const connectedTileClass = isLight
+    ? 'bg-blue-600/9 hover:bg-blue-600/14 border-blue-600/19'
+    : 'bg-blue-400/12 hover:bg-blue-400/20 border-blue-400/22';
+  const connectedIconClass = isLight ? 'bg-blue-600/14 text-blue-800' : 'bg-blue-400/24 text-blue-100';
+  const disconnectedIconClass = isLight ? 'bg-slate-900/10 text-slate-600' : 'bg-white/12 text-slate-300';
 
   const actionBtnClass = isLight
     ? 'bg-white/62 hover:bg-white/90 border-slate-900/[0.08] text-slate-800'
@@ -156,7 +151,7 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
       transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
       onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
-      className="liquid-dock-popover pointer-events-auto relative w-[316px] rounded-[22px] p-2.5 flex flex-col gap-2 select-none overflow-hidden"
+      className="liquid-dock-popover liquid-dock-tray-panel pointer-events-auto relative rounded-[18px] p-2.5 flex flex-col gap-2 select-none"
       style={cardSurfaceStyle}
     >
       {/* Top Fresnel specular rim */}
@@ -180,20 +175,12 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
             onClose();
           }}
           className={`flex items-center gap-2 h-[48px] px-2.5 rounded-[15px] border text-left transition-all duration-150 cursor-pointer active:scale-[0.98] ${
-            networkConnected
-              ? isLight
-                ? 'bg-sky-500/14 hover:bg-sky-500/22 border-sky-500/30'
-                : 'bg-sky-500/20 hover:bg-sky-500/28 border-sky-400/32'
-              : `${subCardClass} hover:opacity-95`
+            networkConnected ? connectedTileClass : `${subCardClass} hover:opacity-95`
           }`}
         >
           <span
             className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 ${
-              networkConnected
-                ? 'bg-sky-500 text-white shadow-[0_2px_8px_rgba(14,165,233,0.42)]'
-                : isLight
-                  ? 'bg-slate-900/10 text-slate-600'
-                  : 'bg-white/12 text-slate-300'
+              networkConnected ? connectedIconClass : disconnectedIconClass
             }`}
           >
             {ethernetOnly ? (
@@ -237,20 +224,12 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
             onClose();
           }}
           className={`flex items-center gap-2 h-[48px] px-2.5 rounded-[15px] border text-left transition-all duration-150 cursor-pointer active:scale-[0.98] ${
-            btActive
-              ? isLight
-                ? 'bg-indigo-500/14 hover:bg-indigo-500/22 border-indigo-500/30'
-                : 'bg-indigo-500/22 hover:bg-indigo-500/30 border-indigo-400/32'
-              : `${subCardClass} hover:opacity-95`
+            btActive ? connectedTileClass : `${subCardClass} hover:opacity-95`
           }`}
         >
           <span
             className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 ${
-              btActive
-                ? 'bg-indigo-500 text-white shadow-[0_2px_8px_rgba(99,102,241,0.42)]'
-                : isLight
-                  ? 'bg-slate-900/10 text-slate-600'
-                  : 'bg-white/12 text-slate-300'
+              btActive ? connectedIconClass : disconnectedIconClass
             }`}
           >
             <Bluetooth className="w-3.5 h-3.5" />
@@ -467,10 +446,7 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
           }}
           className={`flex flex-col items-center justify-center h-[40px] px-1 rounded-[12px] border transition-all duration-150 cursor-pointer active:scale-95 ${actionBtnClass}`}
         >
-          <span className="inline-flex items-center gap-1 text-[10px] font-semibold leading-tight">
-            <Settings className="w-3 h-3 text-sky-400 shrink-0" />
-            <span className="truncate">Cài đặt</span>
-          </span>
+          <span className="text-[10px] font-semibold leading-tight">Cài đặt</span>
           <span className={`text-[9px] font-medium leading-tight mt-0.5 ${mutedTextClass}`}>
             Win+I
           </span>
@@ -484,10 +460,7 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
           }}
           className={`flex flex-col items-center justify-center h-[40px] px-1 rounded-[12px] border transition-all duration-150 cursor-pointer active:scale-95 ${actionBtnClass}`}
         >
-          <span className="inline-flex items-center gap-1 text-[10px] font-semibold leading-tight">
-            <SlidersHorizontal className="w-3 h-3 text-sky-500 shrink-0" />
-            <span className="truncate">Quick Settings</span>
-          </span>
+          <span className="text-[10px] font-semibold leading-tight">Cài đặt nhanh</span>
           <span className={`text-[9px] font-medium leading-tight mt-0.5 ${mutedTextClass}`}>
             Win+A
           </span>
@@ -501,10 +474,7 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
           }}
           className={`flex flex-col items-center justify-center h-[40px] px-1 rounded-[12px] border transition-all duration-150 cursor-pointer active:scale-95 ${actionBtnClass}`}
         >
-          <span className="inline-flex items-center gap-1 text-[10px] font-semibold leading-tight">
-            <Bell className="w-3 h-3 text-indigo-400 shrink-0" />
-            <span className="truncate">Thông báo</span>
-          </span>
+          <span className="text-[10px] font-semibold leading-tight">Thông báo</span>
           <span className={`text-[9px] font-medium leading-tight mt-0.5 ${mutedTextClass}`}>
             Win+N
           </span>
@@ -519,10 +489,7 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
           }}
           className={`flex flex-col items-center justify-center h-[40px] px-1 rounded-[12px] border transition-all duration-150 cursor-pointer active:scale-95 ${actionBtnClass}`}
         >
-          <span className="inline-flex items-center gap-1 text-[10px] font-semibold leading-tight">
-            <ChevronUp className="w-3 h-3 text-emerald-500 shrink-0" />
-            <span className="truncate">Khay hệ thống</span>
-          </span>
+          <span className="text-[10px] font-semibold leading-tight">Khay hệ thống</span>
           <span className={`text-[9px] font-medium leading-tight mt-0.5 ${mutedTextClass}`}>
             Hiện 8s
           </span>

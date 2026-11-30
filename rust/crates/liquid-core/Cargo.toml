@@ -1,0 +1,24 @@
+[package]
+name = "liquid-core"
+version = "2.0.0"
+edition = "2021"
+description = "Core models, atomic config store, Eco FSM, Open-Meteo weather client, and optical wallpaper worker for Liquid Desktop Studio"
+
+[dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "webp", "gif"] }
+jiff = "1.0"
+lru = "0.18.2"
+notify = "6.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+tempfile = "3.12"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }

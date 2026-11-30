@@ -5,6 +5,10 @@ node_modules/
 dist/
 dist-electron/
 native/bin/
+/target/
+src-tauri/target/
+src-tauri/gen/schemas/
+rust/**/target/
 *.exe
 *.dll
 *.pdb

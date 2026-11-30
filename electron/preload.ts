@@ -74,8 +74,8 @@ const liquidAPI: LiquidAPI = {
     return subscribe<WallpaperInfo>('wallpaper:changed', cb);
   },
 
-  onWeather(cb: (weather: WeatherState) => void): () => void {
-    return subscribe<WeatherState>('weather:changed', cb);
+  onWeather(cb: (weather: WeatherState | null) => void): () => void {
+    return subscribe<WeatherState | null>('weather:changed', cb);
   },
 
   onPomodoro(cb: (state: PomodoroState) => void): () => void {

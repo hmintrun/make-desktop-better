@@ -69,3 +69,12 @@ jobs:
             }
             Write-Host ("Verified {0} ({1:N0} bytes)" -f $artifact, $item.Length)
           }
+
+      - name: Check Rust formatting
+        run: cargo fmt --all --check
+
+      - name: Test Rust and Windows integrations
+        run: cargo test --workspace --locked
+
+      - name: Build Tauri release
+        run: npm run build:rust

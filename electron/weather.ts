@@ -44,18 +44,16 @@ interface OpenMeteoGeoResponse {
   }>;
 }
 
-function makeCityKey(city: CityTarget): string {
-  return `${city.lat.toFixed(3)},${city.lon.toFixed(3)}`;
+export function makeCityKey(city: CityTarget): string {
+  return JSON.stringify([city.lat, city.lon, city.name, city.country]);
 }
 
 export class WeatherService {
   private cache: CacheEntry | null = null;
-
-  getCached(): WeatherState | null {
-    return this.cache?.data ?? null;
-  }
+  private requestVersion = 0;
 
   async getWeather(city: CityTarget, force = false): Promise<WeatherState | null> {
+    const version = ++this.requestVersion;
     const key = makeCityKey(city);
     const now = Date.now();
     if (!force && this.cache && this.cache.key === key && now - this.cache.fetchedAt < CACHE_TTL_MS) {
@@ -80,6 +78,7 @@ export class WeatherService {
       }
 
       const json = (await response.json()) as OpenMeteoForecastResponse;
+      if (version !== this.requestVersion) return null;
       const cur = json.current;
       if (!cur || typeof cur.temperature_2m !== 'number') {
         return this.cache?.key === key ? this.cache.data : null;

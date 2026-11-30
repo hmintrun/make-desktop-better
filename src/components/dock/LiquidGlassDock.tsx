@@ -1,17 +1,13 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import {
   Battery,
   BatteryCharging,
-  Bluetooth,
   Cable,
+  ChevronUp,
   ExternalLink,
-  Gem,
-  Leaf,
   Pin,
   PinOff,
-  Plus,
-  SlidersHorizontal,
   Volume1,
   Volume2,
   VolumeX,
@@ -31,6 +27,8 @@ import type {
   SystemControlAction,
   SystemStatusState,
   TelemetryState,
+  TrayIconActionKind,
+  TrayIconItem,
   WallpaperInfo,
   WorkspaceRuntimeState,
 } from '../../lib/types';
@@ -39,6 +37,7 @@ import type { BuiltinSceneId } from '../../lib/scenes';
 import { LiquidGlassSurface } from '../glass/LiquidGlassSurface';
 import { SquircleAppIcon, resolveCuratedAppKey } from './SquircleAppIcon';
 import { SystemTrayPopover } from './SystemTrayPopover';
+import { TrayOverflowPopover } from './TrayOverflowPopover';
 import { WindowSwitcherPopover } from './WindowSwitcherPopover';
 
 const FALLBACK_SYSTEM_STATUS: SystemStatusState = {
@@ -68,17 +67,21 @@ export interface LiquidGlassDockProps {
   visibilityState: DockVisibilityState;
   previewMode?: boolean;
   systemStatus?: SystemStatusState | null;
+  trayIcons?: TrayIconItem[];
   audio?: Pick<AudioSpectrumState, 'volume' | 'muted'> | null;
   telemetry?: Pick<TelemetryState, 'batteryPercent' | 'batteryCharging' | 'batteryAcOnline'> | null;
   onDockAction: (
     action: 'activate' | 'focus' | 'launch' | 'close' | 'openStart',
     payload?: { hwnd?: string; exePath?: string; args?: string },
   ) => void;
+  onTrayIconAction?: (
+    id: string,
+    action: TrayIconActionKind,
+    screenPos?: { x: number; y: number },
+  ) => void;
+  onRefreshTrayIcons?: () => void;
   onUpdateDockConfig: (patch: Partial<DockConfig>) => void;
   onApplyScene?: (scene: BuiltinSceneId) => void;
-  onToggleEco: () => void;
-  onPickApp: () => void;
-  onOpenControlCenter: () => void;
   onSetVolume?: (level?: number, mute?: boolean) => void;
   onSystemControl?: (action: SystemControlAction, value?: number) => void;
   onPopoverOpenChange?: (open: boolean) => void;
@@ -101,6 +104,47 @@ interface ResolvedDockAppEntry {
   isRunning: boolean;
   isActive: boolean;
 }
+
+const dockTimeFormat = new Intl.DateTimeFormat('vi-VN', {
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+const dockDateFormat = new Intl.DateTimeFormat('vi-VN', {
+  day: '2-digit',
+  month: '2-digit',
+  year: 'numeric',
+});
+
+const DockClock = React.memo(function DockClock() {
+  const [now, setNow] = useState(() => new Date());
+
+  useEffect(() => {
+    let timer: number;
+    const tick = () => {
+      const current = new Date();
+      setNow(current);
+      timer = window.setTimeout(tick, 60_000 - (current.getTime() % 60_000));
+    };
+    const refresh = () => {
+      window.clearTimeout(timer);
+      tick();
+    };
+    tick();
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, []);
+
+  return (
+    <time className="liquid-dock-clock" dateTime={now.toISOString()}>
+      <span>{dockTimeFormat.format(now)}</span>
+      <span>{dockDateFormat.format(now)}</span>
+    </time>
+  );
+});
 
 interface TooltipState {
   id: string;
@@ -624,13 +668,13 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
   visibilityState,
   previewMode = false,
   systemStatus = null,
+  trayIcons = [],
   audio = null,
   telemetry = null,
   onDockAction,
+  onTrayIconAction,
+  onRefreshTrayIcons,
   onUpdateDockConfig,
-  onToggleEco,
-  onPickApp,
-  onOpenControlCenter,
   onSetVolume,
   onSystemControl,
   onPopoverOpenChange,
@@ -639,17 +683,16 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
 }: LiquidGlassDockProps) {
   const isLight = theme === 'light';
   const isEcoActive = runtime.effectivePerformanceMode === 'ultraLight';
-  const isCrystal = config.dock.iconStyle === 'crystal-mono';
-  // The dock can still receive input while Eco pauses the covered desktop canvas.
-  const magnificationAllowed =
-    visibilityState === 'visible' && config.dock.magnification && !isEcoActive;
+  const reduceMotion = useReducedMotion();
+  const isHidden = visibilityState === 'hidden';
 
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const capsuleRef = useRef<HTMLDivElement | null>(null);
-  const sheenRef = useRef<HTMLDivElement | null>(null);
+  const utilitiesRef = useRef<HTMLDivElement | null>(null);
+  const appsStripRef = useRef<HTMLDivElement | null>(null);
   const appsDividerRef = useRef<HTMLSpanElement | null>(null);
   const slotRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const magTargetRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const magnifiedTargets = useRef(new Set<HTMLButtonElement>());
   const rafRef = useRef<number | null>(null);
   const pointerClientXRef = useRef<number | null>(null);
 
@@ -657,6 +700,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
   const switcherHoveredRef = useRef(false);
   const contextOpenRef = useRef(false);
   const popoverOpenRef = useRef(false);
+  const trayOverflowOpenRef = useRef(false);
   const windowSwitcherOpenRef = useRef(false);
   const dragActiveRef = useRef(false);
   const pendingDragRef = useRef<PendingDragSession | null>(null);
@@ -672,17 +716,22 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
   const [tooltip, setTooltip] = useState<TooltipState | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [popoverOpen, setPopoverOpen] = useState(false);
+  const [trayOverflowOpen, setTrayOverflowOpen] = useState(false);
   const [windowSwitcher, setWindowSwitcher] = useState<WindowSwitcherState | null>(null);
   const [runningOrder, setRunningOrder] = useState<string[]>([]);
   const [pinnedSlotOrder, setPinnedSlotOrder] = useState<string[]>([]);
   const [dragState, setDragState] = useState<DragRenderState | null>(null);
+  const [layoutWidths, setLayoutWidths] = useState({ viewport: 0, utilities: 0 });
 
   const effectiveSystemStatus = systemStatus ?? FALLBACK_SYSTEM_STATUS;
   const volumeLevel = Math.min(1, Math.max(0, audio?.volume ?? 0.68));
   const isMuted = Boolean(audio?.muted);
   const volumePct = isMuted ? 0 : Math.round(volumeLevel * 100);
-  const batteryPct = Math.round(Math.min(100, Math.max(0, telemetry?.batteryPercent ?? 94)));
-  const isBatteryCharging = Boolean(telemetry?.batteryCharging || telemetry?.batteryAcOnline);
+  const batteryPct = telemetry ? Math.round(Math.min(100, Math.max(0, telemetry.batteryPercent))) : null;
+  const isBatteryCharging = Boolean(telemetry?.batteryCharging);
+  const networkStatus = effectiveSystemStatus.wifiEnabled && effectiveSystemStatus.wifiConnected
+    ? 'wifi'
+    : effectiveSystemStatus.ethernetConnected ? 'ethernet' : 'offline';
   const groupWindows = config.dock.groupWindows !== false;
 
   const { effectivePinned, pinnedEntries: rawPinnedEntries, extraRunningEntries: rawExtraRunningEntries } = useMemo(
@@ -763,7 +812,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
   const activeSwitcherEntry = useMemo(() => {
     if (!windowSwitcher) return null;
     const found = allAppEntries.find((e) => e.id === windowSwitcher.entryId);
-    if (!found || found.runningWindows.length < 2) return null;
+    if (!found || found.runningWindows.length === 0) return null;
     return found;
   }, [allAppEntries, windowSwitcher]);
 
@@ -808,32 +857,41 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
     }
   }, [activeSwitcherEntry, windowSwitcher]);
 
-  // Dynamic macOS Auto-Shrink Icon Sizing so 20+ open apps fit cleanly with zero clipping
+  useLayoutEffect(() => {
+    const viewport = containerRef.current;
+    const utilities = utilitiesRef.current;
+    if (!viewport || !utilities) return;
+
+    const measure = () => {
+      const next = { viewport: viewport.clientWidth, utilities: utilities.offsetWidth };
+      setLayoutWidths((prev) =>
+        prev.viewport === next.viewport && prev.utilities === next.utilities ? prev : next,
+      );
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(viewport);
+    observer.observe(utilities);
+    return () => observer.disconnect();
+  }, [isHidden]);
+
   const totalAppSlots = displayPinnedEntries.length + displayRunningEntries.length;
-  const reservedChromeWidth = 365;
-  const dockMaxViewportW = Math.min(1760, Math.max(480, monitorSize.width - 24));
-  const availableAppsWidth = Math.max(220, dockMaxViewportW - reservedChromeWidth);
+  const hasAppsDivider = displayPinnedEntries.length > 0 && displayRunningEntries.length > 0;
+  // Allow for the shell margins and padding, four row gaps and two separators.
+  const appsAndStartWidth = (layoutWidths.viewport || monitorSize.width) - (layoutWidths.utilities || 190) - 66;
+  const appRowWidth = (size: number) =>
+    totalAppSlots * (size + 6) + Math.max(0, totalAppSlots - 1) * 5 + (hasAppsDivider ? 6 : 0);
+  const fitsAppRow = (size: number) => appRowWidth(size) + size + 6 <= appsAndStartWidth;
+  const densityCap = totalAppSlots >= 21 ? 28 : totalAppSlots >= 16 ? 32 : totalAppSlots >= 13 ? 36 : 40;
+  const appIconSize = [40, 36, 32, 28].find((size) => size <= densityCap && fitsAppRow(size)) ?? 28;
+  const needsAppsScroll = totalAppSlots > 0 && !fitsAppRow(appIconSize);
+  const magnificationAllowed =
+    visibilityState === 'visible' && config.dock.magnification && !isEcoActive && !reduceMotion;
 
-  const appIconSize = useMemo(() => {
-    const candidates = [40, 36, 32, 28] as const;
-    const densityCap =
-      totalAppSlots >= 21 ? 28 : totalAppSlots >= 16 ? 32 : totalAppSlots >= 13 ? 36 : 40;
-    const extraDividerW = displayRunningEntries.length > 0 ? 16 : 0;
-    for (const candidate of candidates) {
-      if (candidate > densityCap) continue;
-      if (totalAppSlots * (candidate + 7) + extraDividerW <= availableAppsWidth) {
-        return candidate;
-      }
-    }
-    return 28;
-  }, [availableAppsWidth, displayRunningEntries.length, totalAppSlots]);
-
-  const slotWidth = appIconSize + 4;
-  const slotHeight = appIconSize + 6;
+  const slotWidth = appIconSize + 6;
+  const slotHeight = appIconSize + 10;
   const buttonSize = appIconSize + 2;
-  const estimatedAppsRowWidth =
-    totalAppSlots * (slotWidth + 3) + (displayRunningEntries.length > 0 ? 16 : 0);
-  const needsAppsScroll = totalAppSlots > 26 || estimatedAppsRowWidth > availableAppsWidth;
 
   const syncInteractive = useCallback(
     (force?: boolean) => {
@@ -845,6 +903,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
               switcherHoveredRef.current ||
               contextOpenRef.current ||
               popoverOpenRef.current ||
+              trayOverflowOpenRef.current ||
               windowSwitcherOpenRef.current ||
               dragActiveRef.current);
       if (lastInteractiveRef.current !== next) {
@@ -855,16 +914,28 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
     [onHoverInteractive, visibilityState],
   );
 
+  const hasWindowSwitcher = Boolean(activeSwitcherEntry);
+  const hasContextMenu = Boolean(contextMenu);
+  const isDragging = Boolean(dragState);
   useEffect(() => {
-    const hasWindowSwitcher = Boolean(windowSwitcher && activeSwitcherEntry);
-    const isDragging = Boolean(dragState);
-    contextOpenRef.current = Boolean(contextMenu);
+    contextOpenRef.current = hasContextMenu;
     popoverOpenRef.current = popoverOpen;
+    trayOverflowOpenRef.current = trayOverflowOpen;
     windowSwitcherOpenRef.current = hasWindowSwitcher;
     dragActiveRef.current = isDragging;
-    onPopoverOpenChange?.(popoverOpen || Boolean(contextMenu) || hasWindowSwitcher || isDragging);
+    onPopoverOpenChange?.(
+      popoverOpen || trayOverflowOpen || hasContextMenu || hasWindowSwitcher || isDragging,
+    );
     syncInteractive();
-  }, [activeSwitcherEntry, contextMenu, dragState, onPopoverOpenChange, popoverOpen, syncInteractive, windowSwitcher]);
+  }, [
+    hasContextMenu,
+    hasWindowSwitcher,
+    isDragging,
+    onPopoverOpenChange,
+    popoverOpen,
+    syncInteractive,
+    trayOverflowOpen,
+  ]);
 
   useEffect(() => {
     if (visibilityState !== 'visible') {
@@ -880,6 +951,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
       setTooltip(null);
       setContextMenu(null);
       setPopoverOpen(false);
+      setTrayOverflowOpen(false);
       setWindowSwitcher(null);
       setDragState(null);
       syncInteractive(false);
@@ -900,6 +972,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
       }
       if (
         popoverOpenRef.current ||
+        trayOverflowOpenRef.current ||
         contextOpenRef.current ||
         windowSwitcherOpenRef.current ||
         dragActiveRef.current
@@ -909,6 +982,33 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
       onHoverInteractive(false);
     };
   }, [clearSwitcherCloseTimer, clearSwitcherOpenTimer, onHoverInteractive, onPopoverOpenChange]);
+
+  // Close TrayOverflowPopover on Escape or outside pointerdown
+  useEffect(() => {
+    if (!trayOverflowOpen) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setTrayOverflowOpen(false);
+      }
+    };
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.closest('[data-dock-tray-overflow-popover="true"]') ||
+          target.closest('[data-dock-tray-overflow-btn="true"]'))
+      ) {
+        return;
+      }
+      setTrayOverflowOpen(false);
+    };
+    window.addEventListener('keydown', handleKey);
+    window.addEventListener('pointerdown', handlePointerDown);
+    return () => {
+      window.removeEventListener('keydown', handleKey);
+      window.removeEventListener('pointerdown', handlePointerDown);
+    };
+  }, [trayOverflowOpen]);
 
   // Close SystemTrayPopover on Escape or outside pointerdown (works cleanly across CSS scale transforms)
   useEffect(() => {
@@ -993,11 +1093,11 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
-    magTargetRefs.current.forEach((el) => {
-      el.style.transition = 'transform 190ms cubic-bezier(0.22, 1, 0.36, 1)';
-      el.style.transform = 'translate3d(0px, 0px, 0px) scale(1)';
-      el.style.zIndex = '1';
+    magnifiedTargets.current.forEach((el) => {
+      el.style.removeProperty('transform');
+      el.style.removeProperty('z-index');
     });
+    magnifiedTargets.current.clear();
   }, []);
 
   useEffect(() => {
@@ -1012,49 +1112,34 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
     if (px === null || !magnificationAllowed) {
       return;
     }
-    const radius = 116;
-    const maxScale = 1.32;
-    const maxLift = 10;
-    const maxSpread = 4.5;
-
-    slotRefs.current.forEach((slotEl, id) => {
+    const radius = 92;
+    const next = new Set<HTMLButtonElement>();
+    const targets: { element: HTMLButtonElement; delta: number }[] = [];
+    // Read slot positions first, then write transforms only for the nearby icons.
+    for (const [id, slotEl] of slotRefs.current) {
       const targetEl = magTargetRefs.current.get(id);
-      if (!targetEl) return;
+      if (!targetEl) continue;
       const rect = slotEl.getBoundingClientRect();
-      const centerX = rect.left + rect.width * 0.5;
-      const delta = centerX - px;
-      const dist = Math.abs(delta);
+      const delta = rect.left + rect.width / 2 - px;
+      if (Math.abs(delta) < radius) targets.push({ element: targetEl, delta });
+    }
 
-      if (dist < radius) {
-        const norm = dist / radius;
-        const cosVal = Math.cos(norm * Math.PI * 0.5);
-        const ease = cosVal * cosVal;
-        const scale = 1 + (maxScale - 1) * ease;
-        const lift = maxLift * ease;
-        const spread = Math.sign(delta) * Math.sin(norm * Math.PI) * maxSpread;
-        targetEl.style.transition = 'transform 45ms linear';
-        targetEl.style.transform = `translate3d(${spread.toFixed(2)}px, ${(-lift).toFixed(2)}px, 0px) scale(${scale.toFixed(3)})`;
-        targetEl.style.zIndex = String(10 + Math.round(ease * 20));
-      } else {
-        targetEl.style.transition = 'transform 110ms ease-out';
-        targetEl.style.transform = 'translate3d(0px, 0px, 0px) scale(1)';
-        targetEl.style.zIndex = '1';
-      }
-    });
+    for (const { element, delta } of targets) {
+      const ease = Math.cos(Math.abs(delta) / radius * Math.PI / 2) ** 2;
+      element.style.transform = `translateY(${(-7 * ease).toFixed(2)}px) scale(${(1 + 0.18 * ease).toFixed(3)})`;
+      element.style.zIndex = String(10 + Math.round(ease * 20));
+      next.add(element);
+    }
+    for (const element of magnifiedTargets.current) {
+      if (next.has(element)) continue;
+      element.style.removeProperty('transform');
+      element.style.removeProperty('z-index');
+    }
+    magnifiedTargets.current = next;
   }, [magnificationAllowed]);
 
   const handleDockPointerMove = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
-      if (capsuleRef.current && sheenRef.current) {
-        const rect = capsuleRef.current.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0) {
-          const mx = ((e.clientX - rect.left) / rect.width) * 100;
-          const my = ((e.clientY - rect.top) / rect.height) * 100;
-          sheenRef.current.style.setProperty('--mx', `${mx.toFixed(1)}%`);
-          sheenRef.current.style.setProperty('--my', `${my.toFixed(1)}%`);
-        }
-      }
-
       if (!magnificationAllowed || activeDragRef.current) return;
       pointerClientXRef.current = e.clientX;
       if (rafRef.current === null) {
@@ -1092,11 +1177,11 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
     (id: string, label: string, subtitle: string | undefined, el: HTMLElement | null) => {
       if (activeDragRef.current) return;
       setHoveredItemId(id);
-      if (contextMenu || popoverOpen || windowSwitcher) return;
+      if (contextMenu || popoverOpen || trayOverflowOpen || windowSwitcher) return;
       const centerX = computeAnchorX(el);
       setTooltip({ id, label, subtitle, centerX });
     },
-    [computeAnchorX, contextMenu, popoverOpen, windowSwitcher],
+    [computeAnchorX, contextMenu, popoverOpen, trayOverflowOpen, windowSwitcher],
   );
 
   const clearItemTooltip = useCallback((id: string) => {
@@ -1114,7 +1199,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
       setHoveredItemId(entry.id);
       clearSwitcherOpenTimer();
 
-      if (entry.runningWindows.length >= 2 && !contextMenu && !popoverOpen) {
+      if (entry.runningWindows.length > 0 && !contextMenu && !popoverOpen && !trayOverflowOpen) {
         if (windowSwitcher?.entryId === entry.id) {
           clearSwitcherCloseTimer();
           setTooltip(null);
@@ -1133,7 +1218,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
         return;
       }
 
-      if (!contextMenu && !popoverOpen && !windowSwitcher) {
+      if (!contextMenu && !popoverOpen && !trayOverflowOpen && !windowSwitcher) {
         const centerX = computeAnchorX(el);
         setTooltip({ id: entry.id, label: entry.name, subtitle, centerX });
       }
@@ -1144,6 +1229,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
       computeAnchorX,
       contextMenu,
       popoverOpen,
+      trayOverflowOpen,
       windowSwitcher,
     ],
   );
@@ -1402,6 +1488,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
           setTooltip(null);
           setContextMenu(null);
           setPopoverOpen(false);
+          setTrayOverflowOpen(false);
           setHoveredItemId(null);
           resetMagnification();
 
@@ -1500,6 +1587,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
       }
       setContextMenu(null);
       setPopoverOpen(false);
+      setTrayOverflowOpen(false);
       setTooltip(null);
 
       if (entry.runningWindows.length >= 2) {
@@ -1572,17 +1660,37 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
       closeWindowSwitcherImmediate();
       setTooltip(null);
       setPopoverOpen(false);
+      setTrayOverflowOpen(false);
       setContextMenu({ entry, centerX });
     },
     [closeWindowSwitcherImmediate, computeAnchorX],
   );
 
   const handleAppsStripWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
-    if (e.deltaY === 0 || e.deltaX !== 0) return;
+    if (e.ctrlKey || e.deltaY === 0 || e.deltaX !== 0) return;
     const el = e.currentTarget;
-    if (el.scrollWidth <= el.clientWidth) return;
-    el.scrollLeft += e.deltaY;
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? el.clientWidth : 1;
+    el.scrollLeft += e.deltaY * unit;
   }, []);
+
+  const updateAppsScrollEdges = useCallback(() => {
+    const el = appsStripRef.current;
+    if (!el) return;
+    el.toggleAttribute('data-scroll-left', el.scrollLeft > 1);
+    el.toggleAttribute('data-scroll-right', el.scrollLeft + el.clientWidth < el.scrollWidth - 1);
+  }, []);
+
+  const handleAppsStripScroll = useCallback(() => {
+    updateAppsScrollEdges();
+    setTooltip(null);
+    setContextMenu(null);
+    closeWindowSwitcherImmediate();
+    resetMagnification();
+  }, [closeWindowSwitcherImmediate, resetMagnification, updateAppsScrollEdges]);
+
+  useLayoutEffect(updateAppsScrollEdges, [
+    appIconSize, hasAppsDivider, isHidden, layoutWidths, needsAppsScroll, totalAppSlots, updateAppsScrollEdges,
+  ]);
 
   const handleStatusPillWheel = useCallback(
     (e: React.WheelEvent<HTMLButtonElement>) => {
@@ -1631,105 +1739,15 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
     [effectivePinned, onUpdateDockConfig],
   );
 
-  const handleToggleIconStyle = useCallback(() => {
-    onUpdateDockConfig({
-      iconStyle: config.dock.iconStyle === 'squircle-color' ? 'crystal-mono' : 'squircle-color',
-    });
-  }, [config.dock.iconStyle, onUpdateDockConfig]);
-
-  if (visibilityState === 'hidden') {
+  if (isHidden) {
     return null;
   }
 
   const isTucked = visibilityState === 'tucked';
-  const dividerClass = isLight
-    ? 'w-px h-7 mx-1.5 bg-slate-900/12 shrink-0'
-    : 'w-px h-7 mx-1.5 bg-white/16 shrink-0';
-
-  const utilityBtnBase = isLight
-    ? 'text-slate-700 hover:text-slate-950 bg-white/45 hover:bg-white/75 border-slate-900/10'
-    : 'text-slate-200 hover:text-white bg-white/10 hover:bg-white/20 border-white/14';
-
+  const switcherHalfWidth = activeSwitcherEntry?.runningWindows.length === 1 ? 132 : 247;
   const popoverSurfaceClass = isLight
     ? 'bg-white/84 text-slate-900 border-white/80 shadow-[0_10px_28px_-6px_rgba(15,23,42,0.22)]'
     : 'bg-slate-900/86 text-slate-50 border-white/18 shadow-[0_12px_30px_-6px_rgba(0,0,0,0.58)]';
-
-  const renderRunningIndicators = (entry: ResolvedDockAppEntry) => {
-    const winCount = entry.runningWindows.length;
-    if (!entry.isRunning || winCount === 0) {
-      return <span aria-hidden="true" className="liquid-dock-dot mt-[2px]" style={{ width: 0, opacity: 0 }} />;
-    }
-
-    if (winCount === 1) {
-      return (
-        <span
-          aria-hidden="true"
-          className="liquid-dock-dot mt-[2px]"
-          style={{
-            width: entry.isActive ? 14 : 4.5,
-            opacity: 1,
-            backgroundColor: entry.isActive
-              ? isLight
-                ? '#0284C7'
-                : '#38BDF8'
-              : isLight
-                ? 'rgba(15, 23, 42, 0.52)'
-                : 'rgba(248, 250, 252, 0.72)',
-            boxShadow: entry.isActive
-              ? isLight
-                ? '0 0 8px rgba(2, 132, 199, 0.55)'
-                : '0 0 10px rgba(56, 189, 248, 0.85)'
-              : 'none',
-          }}
-        />
-      );
-    }
-
-    const dotCount = Math.min(3, winCount);
-    const rawActiveIdx = entry.runningWindows.findIndex((w) => w.isActive);
-    const activeDotIdx = entry.isActive
-      ? rawActiveIdx >= 0
-        ? Math.min(dotCount - 1, rawActiveIdx)
-        : 0
-      : -1;
-
-    return (
-      <span
-        aria-hidden="true"
-        className="mt-[2px] h-[3.5px] flex items-center justify-center gap-[2.5px]"
-      >
-        {Array.from({ length: dotCount }, (_, i) => {
-          const isDotActive = i === activeDotIdx;
-          return (
-            <span
-              key={i}
-              className="liquid-dock-dot"
-              style={{
-                width: isDotActive ? 8.5 : 3.5,
-                opacity: 1,
-                backgroundColor: isDotActive
-                  ? isLight
-                    ? '#0284C7'
-                    : '#38BDF8'
-                  : entry.isActive
-                    ? isLight
-                      ? 'rgba(2, 132, 199, 0.45)'
-                      : 'rgba(125, 211, 252, 0.58)'
-                    : isLight
-                      ? 'rgba(15, 23, 42, 0.52)'
-                      : 'rgba(248, 250, 252, 0.74)',
-                boxShadow: isDotActive
-                  ? isLight
-                    ? '0 0 7px rgba(2, 132, 199, 0.55)'
-                    : '0 0 9px rgba(56, 189, 248, 0.85)'
-                  : 'none',
-              }}
-            />
-          );
-        })}
-      </span>
-    );
-  };
 
   const renderAppSlot = (entry: ResolvedDockAppEntry) => {
     const isDraggedSlot = dragState?.entryId === entry.id;
@@ -1784,6 +1802,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
             ref={registerMagTargetRef(entry.id)}
             type="button"
             aria-label={ariaText}
+            aria-current={entry.isActive ? true : undefined}
             onPointerDown={(e) => handleAppPointerDown(e, entry)}
             onMouseDown={(e) => {
               if (e.button === 1) {
@@ -1793,16 +1812,17 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
             onClick={(e) => handleAppClick(entry, e.currentTarget)}
             onAuxClick={(e) => handleAppAuxClick(e, entry)}
             onContextMenu={(e) => handleAppContextMenu(e, entry)}
-            onPointerEnter={(e) => handleAppSlotPointerEnter(entry, subtitle, e.currentTarget)}
+            onPointerEnter={(e) => {
+              if (e.pointerType !== 'touch') handleAppSlotPointerEnter(entry, subtitle, e.currentTarget);
+            }}
             onPointerLeave={() => handleAppSlotPointerLeave(entry)}
-            className={`relative flex items-center justify-center rounded-[11px] outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 ${
+            className={`liquid-dock-icon-button ${
               isDraggedSlot ? 'cursor-grabbing' : 'cursor-pointer'
             }`}
             style={{
               width: buttonSize,
               height: buttonSize,
               transformOrigin: 'bottom center',
-              willChange: magnificationAllowed || isDraggedSlot ? 'transform' : 'auto',
               touchAction: 'none',
             }}
           >
@@ -1819,27 +1839,12 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
               hovered={isHovered || isDraggedSlot}
             />
 
-            {/* Multi-Window Frosted Count Badge */}
             {winCount >= 2 && (
-              <span
-                aria-hidden="true"
-                className={`pointer-events-none absolute -top-1 -right-1 z-30 min-w-[16px] h-[16px] px-1 rounded-full text-[10px] leading-none font-bold tabular-nums inline-flex items-center justify-center backdrop-blur-md ${
-                  entry.isActive
-                    ? isLight
-                      ? 'bg-sky-600 text-white border border-white/85 shadow-[0_2px_7px_rgba(2,132,199,0.5)]'
-                      : 'bg-sky-400 text-slate-950 border border-white/80 shadow-[0_2px_9px_rgba(56,189,248,0.65)]'
-                    : isLight
-                      ? 'bg-slate-900/84 text-white border border-white/75 shadow-[0_2px_6px_rgba(15,23,42,0.3)]'
-                      : 'bg-slate-800/92 text-sky-100 border border-white/32 shadow-[0_2px_8px_rgba(0,0,0,0.55)]'
-                }`}
-              >
-                {winCount}
-              </span>
+              <span aria-hidden="true" className="liquid-dock-window-count">{winCount}</span>
             )}
           </button>
 
-          {/* Single or Multi-Dot Running Indicators */}
-          {renderRunningIndicators(entry)}
+          <span aria-hidden="true" className="liquid-dock-indicator" data-running={entry.isRunning} data-active={entry.isActive} />
         </motion.div>
       </div>
     );
@@ -1860,7 +1865,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
             key={tooltip.id}
             className="pointer-events-none absolute bottom-[74px] z-30"
             style={{
-              left: `clamp(96px, ${Math.round(tooltip.centerX)}px, calc(100% - 96px))`,
+              left: `clamp(min(168px, 50%), ${Math.round(tooltip.centerX)}px, max(50%, calc(100% - 168px)))`,
               transform: 'translateX(-50%)',
             }}
           >
@@ -1869,9 +1874,9 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 3, scale: 0.96 }}
               transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
-              className={`liquid-dock-popover flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] leading-tight whitespace-nowrap max-w-[320px] ${popoverSurfaceClass}`}
+              className={`liquid-dock-popover flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] leading-tight whitespace-nowrap max-w-[min(320px,calc(100vw-16px))] ${popoverSurfaceClass}`}
             >
-              <span className="font-semibold tracking-tight">{tooltip.label}</span>
+              <span className="min-w-0 truncate font-semibold tracking-tight">{tooltip.label}</span>
               {tooltip.subtitle && (
                 <>
                   <span className="opacity-35">•</span>
@@ -1885,7 +1890,6 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
         )}
       </AnimatePresence>
 
-      {/* Interactive Multi-Window Switcher Popover (308px wide, max 248px tall inside 340px dockWindow) */}
       <AnimatePresence>
         {windowSwitcher && activeSwitcherEntry && !contextMenu && !popoverOpen && !isTucked && (
           <div
@@ -1900,9 +1904,9 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
               scheduleCloseWindowSwitcher(220);
               syncInteractive();
             }}
-            className="pointer-events-auto absolute bottom-[65px] pb-[7px] z-50"
+            className="pointer-events-auto absolute bottom-[69px] pb-[7px] z-50"
             style={{
-              left: `clamp(162px, ${Math.round(windowSwitcher.anchorX)}px, calc(100% - 162px))`,
+              left: `clamp(min(${switcherHalfWidth}px, 50%), ${Math.round(windowSwitcher.anchorX)}px, max(50%, calc(100% - ${switcherHalfWidth}px)))`,
               transform: 'translateX(-50%)',
             }}
           >
@@ -1916,6 +1920,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
               theme={theme}
               isActive={activeSwitcherEntry.isActive}
               windows={activeSwitcherEntry.runningWindows}
+              capturePreviews={!previewMode}
               onFocusWindow={(hwnd) => {
                 lastCycledHwndRef.current = { entryId: activeSwitcherEntry.id, hwnd };
                 onDockAction('focus', { hwnd });
@@ -1934,14 +1939,13 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
         )}
       </AnimatePresence>
 
-      {/* Right-Click Horizontal Floating Glass Context Action Bar — zero vertical clipping in 112px window */}
       <AnimatePresence>
         {contextMenu && !isTucked && (
           <div
             key={contextMenu.entry.id}
             className="pointer-events-none absolute bottom-[72px] z-40"
             style={{
-              left: `clamp(176px, ${Math.round(contextMenu.centerX)}px, calc(100% - 176px))`,
+              left: `clamp(min(176px, 50%), ${Math.round(contextMenu.centerX)}px, max(50%, calc(100% - 176px)))`,
               transform: 'translateX(-50%)',
             }}
           >
@@ -1951,7 +1955,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 5, scale: 0.95 }}
               transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
-              className={`liquid-dock-popover pointer-events-auto flex items-center gap-1 px-1.5 py-1 rounded-full border text-[11.5px] whitespace-nowrap ${popoverSurfaceClass}`}
+              className={`liquid-dock-popover pointer-events-auto flex w-max max-w-[calc(100vw-16px)] items-center gap-1 px-1.5 py-1 rounded-full border text-[11.5px] whitespace-nowrap ${popoverSurfaceClass}`}
             >
               <span className="px-2 text-[11px] font-semibold opacity-75 max-w-[110px] truncate">
                 {contextMenu.entry.name}
@@ -2051,13 +2055,12 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
         )}
       </AnimatePresence>
 
-      {/* Dock Capsule + Right-Aligned SystemTrayPopover Anchor */}
-      <div className="relative h-full flex items-end justify-center max-w-full">
+      <div className="liquid-dock-frame">
         <AnimatePresence>
           {popoverOpen && !isTucked && (
             <div
               key="dock-system-tray-popover"
-              className="pointer-events-none absolute bottom-[72px] right-[8px] z-50"
+              className="pointer-events-none absolute bottom-[76px] right-2 z-50"
             >
               <SystemTrayPopover
                 systemStatus={effectiveSystemStatus}
@@ -2071,11 +2074,29 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
               />
             </div>
           )}
+
+          {trayOverflowOpen && !isTucked && (
+            <div
+              key="dock-tray-overflow-popover"
+              className="pointer-events-none absolute bottom-[76px] right-2 z-50"
+            >
+              <TrayOverflowPopover
+                items={trayIcons}
+                theme={theme}
+                onAction={(id, action, pos) => onTrayIconAction?.(id, action, pos)}
+                onRefresh={onRefreshTrayIcons}
+                onOpenWindowsTray={
+                  onSystemControl
+                    ? () => onSystemControl('openTrayOverflow')
+                    : undefined
+                }
+                onClose={() => setTrayOverflowOpen(false)}
+              />
+            </div>
+          )}
         </AnimatePresence>
 
-        {/* Main Floating Liquid Glass Dock Capsule */}
         <motion.div
-          ref={capsuleRef}
           initial={false}
           animate={
             isTucked
@@ -2083,295 +2104,172 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
               : { y: 0, opacity: 1, scale: 1 }
           }
           transition={
-            runtime.frozen || isEcoActive
+            reduceMotion ? { duration: 0 } : runtime.frozen || isEcoActive
               ? { duration: 0.16, ease: 'easeOut' }
               : { type: 'spring', stiffness: 380, damping: 32, mass: 0.8 }
           }
           onPointerEnter={handleDockPointerEnter}
           onPointerLeave={handleDockPointerLeave}
           onPointerMove={handleDockPointerMove}
-          className={`group relative z-40 mb-[7px] px-2.5 py-[6px] flex items-center ${
-            isTucked ? 'pointer-events-none' : 'pointer-events-auto'
-          }`}
-          style={{ borderRadius: 24, maxWidth: 'calc(100vw - 16px)' }}
+          className={`liquid-dock-shell relative z-40 ${isTucked ? 'pointer-events-none' : 'pointer-events-auto'}`}
         >
-        {/* Optical Liquid Glass Background Surface (isolated underneath so magnified icons never clip) */}
-        <div
-          aria-hidden="true"
-          className="absolute inset-0 pointer-events-none"
-          style={{ borderRadius: 'inherit' }}
-        >
-          <LiquidGlassSurface
-            theme={theme}
-            wallpaperUrl={wallpaperUrl}
-            wallpaperStyle={wallpaperStyle}
-            position={dockPosition}
-            monitorSize={monitorSize}
-            blur={config.glassBlur}
-            refraction={0}
-            opacity={config.glassOpacity}
-            variant="pill"
-            interactive={false}
-            className="w-full h-full liquid-dock-capsule"
-            style={{ borderRadius: 24 }}
-          >
-            <span className="sr-only">Liquid Glass Dock Surface</span>
-          </LiquidGlassSurface>
-
-          {/* Cursor-tracking specular sheen across the dock capsule */}
-          {!isEcoActive && (
-            <div
-              ref={sheenRef}
-              className="liquid-glass-sheen group-hover:opacity-100"
-              style={{ borderRadius: 24, zIndex: 6 }}
-            />
-          )}
-        </div>
-
-        {/* Interactive Foreground Row (overflow-visible for macOS cosine magnification lift) */}
-        <div className="relative z-10 flex items-center gap-[3px]">
-          {/* Compact Windows Start Launcher */}
+          {/* Keep the glass surface below the icons so the hover lift can extend above it. */}
           <div
-            ref={registerSlotRef('dock-start')}
-            className="relative flex flex-col items-center justify-end shrink-0"
-            style={{ width: slotWidth, height: slotHeight }}
+            aria-hidden="true"
+            className="absolute inset-0 pointer-events-none"
+            style={{ borderRadius: 'inherit' }}
           >
-            <button
-              ref={registerMagTargetRef('dock-start')}
-              type="button"
-              aria-label="Windows Start"
-              onClick={() => {
-                closeWindowSwitcherImmediate();
-                setContextMenu(null);
-                onDockAction('openStart');
-              }}
-              onPointerEnter={(e) =>
-                showItemTooltip('dock-start', 'Windows Start', 'Mở trình khởi chạy', e.currentTarget)
-              }
-              onPointerLeave={() => clearItemTooltip('dock-start')}
-              className="relative flex items-center justify-center rounded-[11px] outline-none cursor-pointer focus-visible:ring-2 focus-visible:ring-sky-400/70"
-              style={{
-                width: buttonSize,
-                height: buttonSize,
-                transformOrigin: 'bottom center',
-                willChange: magnificationAllowed ? 'transform' : 'auto',
-              }}
+            <LiquidGlassSurface
+              theme={theme}
+              wallpaperUrl={wallpaperUrl}
+              wallpaperStyle={wallpaperStyle}
+              position={dockPosition}
+              monitorSize={monitorSize}
+              blur={config.glassBlur}
+              refraction={0}
+              opacity={config.glassOpacity}
+              variant="pill"
+              interactive={false}
+              className="w-full h-full liquid-dock-capsule"
             >
-              <SquircleAppIcon
-                name="Start"
-                iconKey="start"
-                iconStyle={config.dock.iconStyle}
-                theme={theme}
-                size={appIconSize}
-                hovered={hoveredItemId === 'dock-start'}
-              />
-            </button>
-            <span className="h-[5.5px]" aria-hidden="true" />
+              <span className="sr-only">Liquid Glass Dock Surface</span>
+            </LiquidGlassSurface>
           </div>
 
-          <span className={dividerClass} aria-hidden="true" />
+          <div className="liquid-dock-row relative z-10">
+            {/* Compact Windows Start Launcher */}
+            <div
+              ref={registerSlotRef('dock-start')}
+              className="relative flex flex-col items-center justify-end shrink-0"
+              style={{ width: slotWidth, height: slotHeight }}
+            >
+              <button
+                ref={registerMagTargetRef('dock-start')}
+                type="button"
+                aria-label="Windows Start"
+                onClick={() => {
+                  closeWindowSwitcherImmediate();
+                  setContextMenu(null);
+                  setPopoverOpen(false);
+                  setTrayOverflowOpen(false);
+                  onDockAction('openStart');
+                }}
+                onPointerEnter={(e) =>
+                  showItemTooltip('dock-start', 'Windows Start', 'Mở trình khởi chạy', e.currentTarget)
+                }
+                onPointerLeave={() => clearItemTooltip('dock-start')}
+                className="liquid-dock-icon-button cursor-pointer"
+                style={{
+                  width: buttonSize,
+                  height: buttonSize,
+                  transformOrigin: 'bottom center',
+                }}
+              >
+                <SquircleAppIcon
+                  name="Start"
+                  iconKey="start"
+                  iconStyle={config.dock.iconStyle}
+                  theme={theme}
+                  size={appIconSize}
+                  hovered={hoveredItemId === 'dock-start'}
+                />
+              </button>
+              <span className="liquid-dock-indicator" aria-hidden="true" />
+            </div>
 
-          {/* Pinned + Extra Live Running Apps (auto-shrinks + smooth wheel scroll if >26 apps) */}
-          <div
-            onWheel={needsAppsScroll ? handleAppsStripWheel : undefined}
-            className={`flex items-center gap-[3px] min-w-0 ${
-              needsAppsScroll
-                ? 'overflow-x-auto overflow-y-hidden no-scrollbar [scrollbar-width:none] [&::-webkit-scrollbar]:hidden pt-5 -mt-5 px-1 -mx-1 scroll-smooth'
-                : 'overflow-visible'
-            }`}
-            style={needsAppsScroll ? { maxWidth: availableAppsWidth } : undefined}
-          >
-            {displayPinnedEntries.map((entry) => renderAppSlot(entry))}
-
-            {displayRunningEntries.length > 0 && (
+            {totalAppSlots > 0 && (
               <>
-                <span ref={appsDividerRef} className={dividerClass} aria-hidden="true" />
-                {displayRunningEntries.map((entry) => renderAppSlot(entry))}
+                <span className="liquid-dock-divider" aria-hidden="true" />
+                <div
+                  ref={appsStripRef}
+                  role="group"
+                  aria-label="Ứng dụng trên Dock"
+                  data-scrollable={needsAppsScroll}
+                  onWheel={needsAppsScroll ? handleAppsStripWheel : undefined}
+                  onScroll={needsAppsScroll ? handleAppsStripScroll : undefined}
+                  className="liquid-dock-apps"
+                >
+                  {displayPinnedEntries.map(renderAppSlot)}
+                  {hasAppsDivider && (
+                    <span ref={appsDividerRef} className="liquid-dock-divider" aria-hidden="true" />
+                  )}
+                  {displayRunningEntries.map(renderAppSlot)}
+                </div>
               </>
             )}
-          </div>
 
-          {/* Add / Pin App (+) Button */}
-          <button
-            type="button"
-            aria-label="Ghim ứng dụng mới"
-            onClick={() => {
-              closeWindowSwitcherImmediate();
-              setContextMenu(null);
-              onPickApp();
-            }}
-            onPointerEnter={(e) =>
-              showItemTooltip('dock-add', 'Ghim ứng dụng', 'Chọn tệp .exe hoặc .lnk', e.currentTarget)
-            }
-            onPointerLeave={() => clearItemTooltip('dock-add')}
-            className={`ml-0.5 flex items-center justify-center w-[32px] h-[32px] rounded-[11px] border transition-all duration-150 cursor-pointer active:scale-95 shrink-0 ${utilityBtnBase}`}
-          >
-            <Plus className="w-4 h-4" />
-          </button>
+            <span className="liquid-dock-divider" aria-hidden="true" />
 
-          {/* Quick Controls Cluster: Icon Style, Eco Toggle, Control Center */}
-          <span className={dividerClass} aria-hidden="true" />
+            <div ref={utilitiesRef} className="liquid-dock-utilities">
+              <button
+                type="button"
+                data-dock-tray-overflow-btn="true"
+                aria-label="Hiện biểu tượng ẩn của Windows"
+                aria-expanded={trayOverflowOpen}
+                aria-haspopup="dialog"
+                title="Ứng dụng chạy nền"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  closeWindowSwitcherImmediate();
+                  setContextMenu(null);
+                  setTooltip(null);
+                  setPopoverOpen(false);
+                  setTrayOverflowOpen((prev) => !prev);
+                }}
+                onPointerEnter={(e) =>
+                  showItemTooltip(
+                    'dock-tray-overflow',
+                    'Ứng dụng chạy nền',
+                    trayIcons.length > 0 ? `${trayIcons.length} biểu tượng` : 'Khay hệ thống',
+                    e.currentTarget,
+                  )
+                }
+                onPointerLeave={() => clearItemTooltip('dock-tray-overflow')}
+                className="liquid-dock-utility-button"
+              >
+                <ChevronUp aria-hidden="true" />
+              </button>
 
-          <div className="flex items-center gap-1 shrink-0">
-            {/* Dual-Mode Icon Style Quick Toggle (Squircle Color <-> Crystal Mono) */}
-            <button
-              type="button"
-              aria-label="Đổi kiểu biểu tượng"
-              aria-pressed={isCrystal}
-              onClick={handleToggleIconStyle}
-              onPointerEnter={(e) =>
-                showItemTooltip(
-                  'dock-icon-style',
-                  isCrystal ? 'Tinted Crystal (iOS 26)' : 'Liquid Squircle Color',
-                  'Nhấn để đổi phong cách icon',
-                  e.currentTarget,
-                )
-              }
-              onPointerLeave={() => clearItemTooltip('dock-icon-style')}
-              className={`flex items-center justify-center w-[32px] h-[32px] rounded-[11px] border transition-all duration-150 cursor-pointer active:scale-95 ${
-                isCrystal
-                  ? isLight
-                    ? 'bg-sky-500/16 text-sky-700 border-sky-500/35 shadow-[0_0_12px_rgba(14,165,233,0.2)]'
-                    : 'bg-sky-400/20 text-sky-200 border-sky-300/35 shadow-[0_0_14px_rgba(56,189,248,0.28)]'
-                  : utilityBtnBase
-              }`}
-            >
-              <Gem className="w-3.5 h-3.5" />
-            </button>
-
-            {/* Quick Eco Mode Toggle */}
-            <button
-              type="button"
-              aria-label="Bật tắt chế độ Siêu nhẹ Eco"
-              aria-pressed={isEcoActive}
-              onClick={() => {
-                setContextMenu(null);
-                onToggleEco();
-              }}
-              onPointerEnter={(e) =>
-                showItemTooltip(
-                  'dock-eco',
-                  isEcoActive ? 'Siêu nhẹ (Eco): Đang bật' : 'Chế độ Siêu nhẹ (Eco)',
-                  'Ctrl+Alt+E',
-                  e.currentTarget,
-                )
-              }
-              onPointerLeave={() => clearItemTooltip('dock-eco')}
-              className={`flex items-center justify-center w-[32px] h-[32px] rounded-[11px] border transition-all duration-150 cursor-pointer active:scale-95 ${
-                isEcoActive
-                  ? isLight
-                    ? 'bg-emerald-500/20 text-emerald-700 border-emerald-500/45 shadow-[0_0_12px_rgba(16,185,129,0.26)]'
-                    : 'bg-emerald-500/24 text-emerald-300 border-emerald-400/45 shadow-[0_0_14px_rgba(52,211,153,0.34)]'
-                  : utilityBtnBase
-              }`}
-            >
-              <Leaf className="w-3.5 h-3.5" />
-            </button>
-
-            {/* System Status Pill (Wi-Fi, Bluetooth, Scrollable Volume, Battery %) */}
-            <button
-              type="button"
-              data-dock-status-pill="true"
-              aria-label="Trạng thái hệ thống & Cài đặt nhanh"
-              aria-expanded={popoverOpen}
-              onClick={(e) => {
-                e.stopPropagation();
-                closeWindowSwitcherImmediate();
-                setContextMenu(null);
-                setTooltip(null);
-                setPopoverOpen((prev) => !prev);
-              }}
-              onWheel={handleStatusPillWheel}
-              onPointerEnter={(e) =>
-                showItemTooltip(
-                  'dock-system-tray',
-                  'Khay hệ thống & Cài đặt nhanh',
-                  `Âm lượng ${volumePct}% (cuộn chuột ±5%)`,
-                  e.currentTarget,
-                )
-              }
-              onPointerLeave={() => clearItemTooltip('dock-system-tray')}
-              className={`flex items-center gap-1.5 h-[32px] px-2.5 rounded-[11px] border transition-all duration-150 cursor-pointer active:scale-[0.98] ${
-                popoverOpen
-                  ? isLight
-                    ? 'bg-sky-500/18 text-sky-900 border-sky-500/42 shadow-[0_0_12px_rgba(14,165,233,0.22)]'
-                    : 'bg-sky-400/22 text-white border-sky-300/42 shadow-[0_0_14px_rgba(56,189,248,0.3)]'
-                  : utilityBtnBase
-              }`}
-            >
-              {/* Wi-Fi / Ethernet */}
-              {effectiveSystemStatus.ethernetConnected && !effectiveSystemStatus.wifiConnected ? (
-                <Cable className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-              ) : effectiveSystemStatus.wifiEnabled && effectiveSystemStatus.wifiConnected ? (
-                <Wifi className="w-3.5 h-3.5 shrink-0" />
-              ) : (
-                <WifiOff className="w-3.5 h-3.5 opacity-45 shrink-0" />
-              )}
-
-              {/* Bluetooth */}
-              <Bluetooth
-                className={`w-3.5 h-3.5 shrink-0 ${
-                  effectiveSystemStatus.bluetoothEnabled
-                    ? effectiveSystemStatus.bluetoothConnectedCount > 0
-                      ? isLight
-                        ? 'text-indigo-600'
-                        : 'text-sky-300'
-                      : isLight
-                        ? 'text-sky-600'
-                        : 'text-sky-400'
-                    : 'opacity-40'
-                }`}
-              />
-
-              {/* Volume */}
-              {isMuted || volumePct === 0 ? (
-                <VolumeX className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-              ) : volumePct < 50 ? (
-                <Volume1 className="w-3.5 h-3.5 shrink-0" />
-              ) : (
-                <Volume2 className="w-3.5 h-3.5 shrink-0" />
-              )}
-
-              {/* Battery % */}
-              <span className="inline-flex items-center gap-0.5 pl-0.5 text-[11px] font-semibold tabular-nums shrink-0">
-                {isBatteryCharging ? (
-                  <BatteryCharging
-                    className={`w-3.5 h-3.5 ${isLight ? 'text-emerald-600' : 'text-emerald-400'}`}
-                  />
-                ) : (
-                  <Battery
-                    className={`w-3.5 h-3.5 ${batteryPct <= 20 ? 'text-rose-400' : 'opacity-80'}`}
-                  />
+              <button
+                type="button"
+                data-dock-status-pill="true"
+                aria-label="Trạng thái hệ thống & Cài đặt nhanh"
+                aria-expanded={popoverOpen}
+                aria-haspopup="dialog"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  closeWindowSwitcherImmediate();
+                  setContextMenu(null);
+                  setTooltip(null);
+                  setTrayOverflowOpen(false);
+                  setPopoverOpen((prev) => !prev);
+                }}
+                onWheel={handleStatusPillWheel}
+                onPointerEnter={(e) =>
+                  showItemTooltip(
+                    'dock-system-tray',
+                    'Cài đặt nhanh',
+                    `Âm lượng ${volumePct}% · Cuộn để chỉnh`,
+                    e.currentTarget,
+                  )
+                }
+                onPointerLeave={() => clearItemTooltip('dock-system-tray')}
+                className="liquid-dock-status"
+              >
+                {networkStatus === 'ethernet' ? <Cable aria-hidden="true" /> :
+                  networkStatus === 'wifi' ? <Wifi aria-hidden="true" /> : <WifiOff aria-hidden="true" className="opacity-55" />}
+                {isMuted || volumePct === 0 ? <VolumeX aria-hidden="true" /> :
+                  volumePct < 50 ? <Volume1 aria-hidden="true" /> : <Volume2 aria-hidden="true" />}
+                {batteryPct !== null && (
+                  <span className="liquid-dock-battery" data-low={batteryPct <= 20} data-charging={isBatteryCharging}>
+                    {isBatteryCharging ? <BatteryCharging aria-hidden="true" /> : <Battery aria-hidden="true" />}
+                    <span>{batteryPct}%</span>
+                  </span>
                 )}
-                <span>{batteryPct}%</span>
-              </span>
-            </button>
-
-            {/* Control Center Shortcut */}
-            <button
-              type="button"
-              aria-label="Mở Control Center"
-              onClick={() => {
-                closeWindowSwitcherImmediate();
-                setContextMenu(null);
-                setPopoverOpen(false);
-                onOpenControlCenter();
-              }}
-              onPointerEnter={(e) =>
-                showItemTooltip(
-                  'dock-settings',
-                  'Control Center',
-                  'Tùy chỉnh Glass, Scene & Taskbar',
-                  e.currentTarget,
-                )
-              }
-              onPointerLeave={() => clearItemTooltip('dock-settings')}
-              className={`flex items-center justify-center w-[32px] h-[32px] rounded-[11px] border transition-all duration-150 cursor-pointer active:scale-95 ${utilityBtnBase}`}
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-            </button>
+              </button>
+              <DockClock />
+            </div>
           </div>
-        </div>
         </motion.div>
       </div>
     </div>

@@ -18,6 +18,7 @@ export type SystemControlAction =
   | 'openBluetooth'
   | 'openSound'
   | 'openNotifications'
+  | 'openTrayOverflow'
   | 'peekTaskbar';
 
 export interface SystemStatusState {
@@ -94,6 +95,23 @@ export interface DockAppsSnapshot {
   running: DockRunningWindow[];
 }
 
+export type TrayIconActionKind = 'leftClick' | 'doubleClick' | 'rightClick' | 'middleClick';
+
+export interface TrayIconItem {
+  id: string;
+  hwnd: string;
+  uId: number;
+  pid: number;
+  processName: string;
+  exePath: string;
+  title: string;
+  tooltip: string;
+  iconDataUrl?: string | null;
+  isPromoted: boolean;
+  isNative: boolean;
+  order: number;
+}
+
 export interface DockConfig {
   enabled: boolean;
   mode: DockMode;
@@ -149,6 +167,7 @@ export interface MediaState {
   positionSec: number;
   durationSec: number;
   thumbnailBase64: string | null;
+  dominantColorHex?: string | null;
   updatedAt: number;
 }
 
@@ -230,8 +249,16 @@ export interface DisplayInfo {
 
 export interface WallpaperInfo {
   url: string;
+  blurredUrlBase?: string;
   style: 'fill' | 'fit' | 'stretch' | 'tile' | 'center';
   revision: number;
+}
+
+export interface InteractiveRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 export interface WidgetPosition {
@@ -298,6 +325,7 @@ export interface InitialStatePayload {
   islandAutoHide?: IslandAutoHideState;
   runtime: WorkspaceRuntimeState;
   dockApps: DockAppsSnapshot;
+  trayIcons?: TrayIconItem[];
   systemStatus?: SystemStatusState | null;
 }
 
@@ -310,11 +338,12 @@ export interface LiquidAPI {
   onConfig(cb: (config: AppConfig) => void): () => void;
   onDisplays(cb: (payload: { displays: DisplayInfo[]; activeDisplay: DisplayInfo }) => void): () => void;
   onWallpaper(cb: (wallpaper: WallpaperInfo) => void): () => void;
-  onWeather(cb: (weather: WeatherState) => void): () => void;
+  onWeather(cb: (weather: WeatherState | null) => void): () => void;
   onPomodoro(cb: (state: PomodoroState) => void): () => void;
   onIslandAutoHide?: (cb: (state: IslandAutoHideState) => void) => () => void;
   onRuntime(cb: (state: WorkspaceRuntimeState) => void): () => void;
   onDockApps(cb: (data: DockAppsSnapshot) => void): () => void;
+  onTrayIcons?: (cb: (items: TrayIconItem[]) => void) => () => void;
   onSystemStatus?: (cb: (status: SystemStatusState) => void) => () => void;
   onToast(cb: (toast: ToastNotification) => void): () => void;
   onOpenSettings(cb: () => void): () => void;
@@ -335,6 +364,13 @@ export interface LiquidAPI {
   ): void;
   pickDockApp(): Promise<DockPinnedItem | null>;
   requestDockApps(): void;
+  requestTrayIcons?: (refresh?: boolean) => void;
+  trayIconAction?: (
+    id: string,
+    action: TrayIconActionKind,
+    screenPos?: { x: number; y: number },
+  ) => void;
+  getDockWindowPreviews?: (hwnds: string[]) => Promise<Record<string, string>>;
   systemControl?: (action: SystemControlAction, value?: number) => void;
   requestSystemStatus?: () => void;
   restoreTaskbar(): Promise<void>;
@@ -347,6 +383,7 @@ export interface LiquidAPI {
   updatePomodoro(state: PomodoroState): void;
   openSpotify(): void;
   openExternal(url: string): void;
+  reportInteractiveRects?: (windowKind: 'desktop' | 'island' | 'dock', rects: InteractiveRect[]) => void;
 }
 
 declare global {

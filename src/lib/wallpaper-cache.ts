@@ -16,9 +16,11 @@ function makeCacheKey(
   monitorWidth: number,
   monitorHeight: number,
   style: WallpaperInfo['style'],
+  blurredUrlBase?: string | null,
 ): string {
   const roundedBlur = Math.round(blurPx * 2) / 2;
-  return `${wallpaperUrl}|b=${roundedBlur}|w=${Math.round(monitorWidth)}|h=${Math.round(monitorHeight)}|s=${style}`;
+  const baseTag = blurredUrlBase ? `|u=${blurredUrlBase}` : '';
+  return `${wallpaperUrl}${baseTag}|b=${roundedBlur}|w=${Math.round(monitorWidth)}|h=${Math.round(monitorHeight)}|s=${style}`;
 }
 
 function getCachedEntry(key: string): CacheEntry | null {
@@ -65,6 +67,77 @@ export function clearWallpaperCache(): void {
   }
   lruCache.clear();
   inFlight.clear();
+}
+
+/**
+ * Resolves the Rust `liquid-asset` worker pre-blurred wallpaper endpoint URL when running on the
+ * Tauri backend (`http://liquid-asset.localhost/wallpaper/current` or explicit `blurredUrlBase`),
+ * or returns `null` for Electron / browser preview URLs.
+ */
+export function buildRustBlurredWallpaperUrl(
+  wallpaperUrl: string,
+  blurPx: number,
+  monitorWidth: number,
+  monitorHeight: number,
+  style: WallpaperInfo['style'] = 'fill',
+  blurredUrlBase?: string | null,
+): string | null {
+  const roundedBlur = Math.round(Math.max(0, blurPx) * 2) / 2;
+  const w = Math.max(1, Math.round(monitorWidth));
+  const h = Math.max(1, Math.round(monitorHeight));
+
+  let baseEndpoint: string | null = null;
+  let rev: string | null = null;
+
+  if (blurredUrlBase && blurredUrlBase.trim().length > 0) {
+    try {
+      const parsedBase = new URL(blurredUrlBase);
+      baseEndpoint = `${parsedBase.origin}${parsedBase.pathname}`;
+      rev = parsedBase.searchParams.get('v');
+    } catch {
+      baseEndpoint = null;
+    }
+  }
+
+  if (!baseEndpoint) {
+    if (
+      wallpaperUrl.startsWith('http://liquid-asset.localhost/wallpaper/current') ||
+      wallpaperUrl.startsWith('https://liquid-asset.localhost/wallpaper/current')
+    ) {
+      try {
+        const parsedCurrent = new URL(wallpaperUrl);
+        baseEndpoint = `${parsedCurrent.origin}/wallpaper/blurred`;
+        rev = parsedCurrent.searchParams.get('v');
+      } catch {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  } else if (rev === null) {
+    try {
+      const parsedCurrent = new URL(wallpaperUrl);
+      rev = parsedCurrent.searchParams.get('v');
+    } catch {
+      // ignore non-standard URL
+    }
+  }
+
+  const vQuery = rev !== null ? `v=${encodeURIComponent(rev)}&` : '';
+  return `${baseEndpoint}?${vQuery}blur=${roundedBlur}&w=${w}&h=${h}&style=${encodeURIComponent(style)}`;
+}
+
+function preloadImageEntry(url: string): Promise<CacheEntry | null> {
+  if (typeof Image === 'undefined') {
+    return Promise.resolve({ url, isBlobUrl: false });
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve({ url, isBlobUrl: false });
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
 }
 
 function drawWallpaperWithStyle(
@@ -131,7 +204,24 @@ async function generatePreblurredWallpaper(
   monitorWidth: number,
   monitorHeight: number,
   style: WallpaperInfo['style'],
+  blurredUrlBase?: string | null,
 ): Promise<CacheEntry | null> {
+  const rustBlurredUrl = buildRustBlurredWallpaperUrl(
+    wallpaperUrl,
+    blurPx,
+    monitorWidth,
+    monitorHeight,
+    style,
+    blurredUrlBase,
+  );
+  if (rustBlurredUrl) {
+    const preloaded = await preloadImageEntry(rustBlurredUrl);
+    if (preloaded) {
+      return preloaded;
+    }
+    // Fall back to <canvas> pipeline below if Rust pre-blurred image failed to load
+  }
+
   if (
     typeof document === 'undefined' ||
     typeof Image === 'undefined' ||
@@ -202,8 +292,9 @@ async function generatePreblurredWallpaper(
 }
 
 /**
- * Generates and shares a single 0.5x (max 960x540) pre-blurred wallpaper ObjectURL across all
- * Liquid Glass cards via an LRU cache (max 4 entries), debouncing blur slider drags cleanly.
+ * Generates and shares a single 0.5x (max 960x540) pre-blurred wallpaper texture URL across all
+ * Liquid Glass cards via an LRU cache (max 4 entries), using the zero-jank Rust `liquid-asset`
+ * worker endpoint when available with automatic `<canvas>` fallback for Electron and preview mode.
  */
 export function usePreblurredWallpaper(
   wallpaperUrl: string | null | undefined,
@@ -211,6 +302,7 @@ export function usePreblurredWallpaper(
   monitorWidth: number,
   monitorHeight: number,
   style: WallpaperInfo['style'] = 'fill',
+  blurredUrlBase?: string | null,
 ): string | null {
   const [debouncedBlur, setDebouncedBlur] = useState<number>(blurPx);
 
@@ -225,7 +317,14 @@ export function usePreblurredWallpaper(
   }, [blurPx, debouncedBlur]);
 
   const activeKey = wallpaperUrl
-    ? makeCacheKey(wallpaperUrl, debouncedBlur, monitorWidth, monitorHeight, style)
+    ? makeCacheKey(
+        wallpaperUrl,
+        debouncedBlur,
+        monitorWidth,
+        monitorHeight,
+        style,
+        blurredUrlBase,
+      )
     : null;
 
   const [resolved, setResolved] = useState<string | null>(() => {
@@ -255,6 +354,7 @@ export function usePreblurredWallpaper(
         monitorWidth,
         monitorHeight,
         style,
+        blurredUrlBase,
       ).then((entry) => {
         inFlight.delete(activeKey);
         if (entry) {
@@ -274,7 +374,7 @@ export function usePreblurredWallpaper(
     return () => {
       cancelled = true;
     };
-  }, [wallpaperUrl, activeKey, debouncedBlur, monitorWidth, monitorHeight, style]);
+  }, [wallpaperUrl, activeKey, debouncedBlur, monitorWidth, monitorHeight, style, blurredUrlBase]);
 
   return wallpaperUrl ? resolved : null;
 }

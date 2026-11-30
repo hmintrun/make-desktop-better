@@ -1,4 +1,5 @@
 import { app } from 'electron';
+import { randomUUID } from 'node:crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -23,6 +24,7 @@ export type SystemControlAction =
   | 'openBluetooth'
   | 'openSound'
   | 'openNotifications'
+  | 'openTrayOverflow'
   | 'peekTaskbar';
 
 export interface SystemStatusState {
@@ -315,7 +317,7 @@ export interface LiquidAPI {
   onConfig(cb: (config: AppConfig) => void): () => void;
   onDisplays(cb: (payload: { displays: DisplayInfo[]; activeDisplay: DisplayInfo }) => void): () => void;
   onWallpaper(cb: (wallpaper: WallpaperInfo) => void): () => void;
-  onWeather(cb: (weather: WeatherState) => void): () => void;
+  onWeather(cb: (weather: WeatherState | null) => void): () => void;
   onPomodoro(cb: (state: PomodoroState) => void): () => void;
   onIslandAutoHide(cb: (state: IslandAutoHideState) => void): () => void;
   onRuntime(cb: (state: WorkspaceRuntimeState) => void): () => void;
@@ -814,20 +816,24 @@ function writeJsonAtomic(filePath: string, payload: unknown): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const json = JSON.stringify(payload, null, 2);
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpPath = `${filePath}.${randomUUID()}.tmp`;
+  const fd = fs.openSync(tmpPath, 'wx');
 
   try {
-    fs.writeFileSync(tmpPath, json, 'utf8');
-    fs.renameSync(tmpPath, filePath);
-  } catch {
     try {
-      if (fs.existsSync(tmpPath)) {
-        fs.unlinkSync(tmpPath);
-      }
+      fs.writeFileSync(fd, json, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmpPath, filePath);
+  } catch (error) {
+    try {
+      fs.unlinkSync(tmpPath);
     } catch {
       // ignore cleanup error
     }
-    fs.writeFileSync(filePath, json, 'utf8');
+    throw error;
   }
 }
 
@@ -1360,8 +1366,8 @@ export class ConfigStore {
     };
     try {
       writeJsonAtomic(this.pomodoroPath, this.pomodoro);
-    } catch {
-      // non-fatal persistence failure
+    } catch (error) {
+      console.warn('Could not save Pomodoro state:', error);
     }
     return this.pomodoro;
   }
@@ -1640,8 +1646,8 @@ export class ConfigStore {
   private persistConfig(): void {
     try {
       writeJsonAtomic(this.configPath, this.config);
-    } catch {
-      // non-fatal persistence failure
+    } catch (error) {
+      console.warn('Could not save Studio settings:', error);
     }
   }
 }

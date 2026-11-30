@@ -21,6 +21,7 @@ import {
 } from '../src/lib/layout-utils';
 import { resolveCuratedAppKey } from '../src/components/dock/SquircleAppIcon';
 import { SystemTrayPopover } from '../src/components/dock/SystemTrayPopover';
+import { TrayOverflowPopover } from '../src/components/dock/TrayOverflowPopover';
 import { LiquidGlassDock } from '../src/components/dock/LiquidGlassDock';
 import { DynamicIsland } from '../src/components/island/DynamicIsland';
 import { IslandView } from '../src/views/IslandView';
@@ -31,6 +32,7 @@ import type {
   DockRunningWindow,
   EcoConfig,
   SystemStatusState,
+  TrayIconItem,
   WeatherState,
   WidgetId,
   WidgetPosition,
@@ -645,11 +647,29 @@ describe('SystemTrayPopover & LiquidGlassDock System Status Pill', () => {
     const onSetVolume = vi.fn();
     const onSystemControl = vi.fn();
     const onDockAction = vi.fn();
+    const onTrayIconAction = vi.fn();
+    const sampleTrayIcons: TrayIconItem[] = [
+      {
+        id: 'hwnd:1001:uid:1',
+        hwnd: '1001',
+        uId: 1,
+        pid: 1001,
+        processName: 'UniKeyNT',
+        exePath: 'C:\\Tools\\UniKeyNT.exe',
+        title: 'UniKey',
+        tooltip: 'Vietnamese (Telex)',
+        iconDataUrl: null,
+        isPromoted: false,
+        isNative: true,
+        order: 0,
+      },
+    ];
 
     const { container } = render(
       React.createElement(LiquidGlassDock, {
         config: demo.config,
         dockApps: demo.dockApps,
+        trayIcons: sampleTrayIcons,
         runtime: demo.runtime,
         theme: 'light',
         visibilityState: 'visible',
@@ -657,11 +677,9 @@ describe('SystemTrayPopover & LiquidGlassDock System Status Pill', () => {
         audio: { volume: 0.5, muted: false },
         telemetry: { batteryPercent: 88, batteryCharging: true, batteryAcOnline: true },
         onDockAction,
+        onTrayIconAction,
         onUpdateDockConfig: vi.fn(),
         onApplyScene: vi.fn(),
-        onToggleEco: vi.fn(),
-        onPickApp: vi.fn(),
-        onOpenControlCenter: vi.fn(),
         onSetVolume,
         onSystemControl,
         onPopoverOpenChange,
@@ -676,6 +694,21 @@ describe('SystemTrayPopover & LiquidGlassDock System Status Pill', () => {
       name: 'Trạng thái hệ thống & Cài đặt nhanh',
     });
     expect(pillBtn.textContent).toContain('88%');
+    const clock = screen.getByRole('time');
+    expect(clock.children[0].textContent).toMatch(/^\d{2}:\d{2}$/);
+    expect(clock.children[1].textContent).toMatch(/^\d{2}\/\d{2}\/\d{4}$/);
+    expect(screen.queryByRole('group', { name: 'Công cụ Dock' })).toBeNull();
+
+    // Clicking ^ opens rebuilt Liquid Glass TrayOverflowPopover WITHOUT raising Windows taskbar
+    const overflowBtn = screen.getByRole('button', { name: 'Hiện biểu tượng ẩn của Windows' });
+    fireEvent.click(overflowBtn);
+    expect(onSystemControl).not.toHaveBeenCalledWith('openTrayOverflow');
+    expect(screen.getByRole('dialog', { name: 'Ứng dụng chạy nền' })).toBeTruthy();
+    expect(overflowBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(onPopoverOpenChange).toHaveBeenLastCalledWith(true);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(overflowBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(onPopoverOpenChange).toHaveBeenLastCalledWith(false);
 
     // Scroll wheel directly on System Status Pill adjusts volume by +5%
     fireEvent.wheel(pillBtn, { deltaY: -100 });
@@ -709,6 +742,109 @@ describe('SystemTrayPopover & LiquidGlassDock System Status Pill', () => {
       expect.objectContaining({ exePath: 'C:\\Program Files\\Microsoft VS Code\\Code.exe' }),
     );
     expect(onHoverInteractive).toHaveBeenLastCalledWith(false);
+  });
+});
+
+describe('TrayOverflowPopover interactions', () => {
+  it('filters hidden vs all items, renders hover tooltips, dispatches click actions, and supports fallback menu & refresh', () => {
+    const onAction = vi.fn();
+    const onRefresh = vi.fn();
+    const onOpenWindowsTray = vi.fn();
+    const onClose = vi.fn();
+
+    const items: TrayIconItem[] = [
+      {
+        id: 'hwnd:101:uid:1',
+        hwnd: '101',
+        uId: 1,
+        pid: 4001,
+        processName: 'UniKeyNT',
+        exePath: 'C:\\Tools\\UniKeyNT.exe',
+        title: 'UniKey',
+        tooltip: 'Vietnamese (Telex)',
+        iconDataUrl: null,
+        isPromoted: false,
+        isNative: true,
+        order: 0,
+      },
+      {
+        id: 'hwnd:202:uid:2',
+        hwnd: '202',
+        uId: 2,
+        pid: 4002,
+        processName: 'SecurityHealthSystray',
+        exePath: 'C:\\Windows\\System32\\SecurityHealthSystray.exe',
+        title: 'Windows Security',
+        tooltip: 'Actions recommended',
+        iconDataUrl: null,
+        isPromoted: true,
+        isNative: true,
+        order: 1,
+      },
+      {
+        id: 'fallback:C:\\Program Files\\Zalo\\Zalo.exe',
+        hwnd: '0',
+        uId: 0,
+        pid: 4003,
+        processName: 'Zalo',
+        exePath: 'C:\\Program Files\\Zalo\\Zalo.exe',
+        title: 'Zalo',
+        tooltip: 'Zalo Desktop',
+        iconDataUrl: null,
+        isPromoted: false,
+        isNative: false,
+        order: 2,
+      },
+    ];
+
+    render(
+      React.createElement(TrayOverflowPopover, {
+        items,
+        theme: 'dark',
+        onAction,
+        onRefresh,
+        onOpenWindowsTray,
+        onClose,
+      }),
+    );
+
+    const dialog = screen.getByRole('dialog', { name: 'Ứng dụng chạy nền' });
+    expect(within(dialog).getByText('3')).toBeTruthy();
+
+    // Hover shows app title & live tooltip in the footer bar
+    const unikeyBtn = within(dialog).getByRole('button', { name: 'UniKey' });
+    fireEvent.mouseEnter(unikeyBtn);
+    expect(within(dialog).getByText('Vietnamese (Telex)')).toBeTruthy();
+
+    // Filter to hidden icons only -> SecurityHealth (isPromoted: true) disappears
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Đang ẩn (2)' }));
+    expect(within(dialog).queryByRole('button', { name: 'Windows Security' })).toBeNull();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Tất cả' }));
+    expect(within(dialog).getByRole('button', { name: 'Windows Security' })).toBeTruthy();
+
+    // Native right click dispatches rightClick with physical screen coordinates and closes popover
+    fireEvent.contextMenu(unikeyBtn, { screenX: 900, screenY: 600 });
+    expect(onAction).toHaveBeenCalledWith('hwnd:101:uid:1', 'rightClick', expect.any(Object));
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Fallback item right click opens inline mini-menu instead of closing immediately
+    const zaloBtn = within(dialog).getByRole('button', { name: 'Zalo' });
+    fireEvent.contextMenu(zaloBtn);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Mở nhanh' }));
+    expect(onAction).toHaveBeenCalledWith(
+      'fallback:C:\\Program Files\\Zalo\\Zalo.exe',
+      'doubleClick',
+      undefined,
+    );
+    expect(onClose).toHaveBeenCalledTimes(2);
+
+    // Refresh & explicit Windows fallback button
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Làm mới biểu tượng nền' }));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Mở khay Windows gốc' }));
+    expect(onOpenWindowsTray).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -794,9 +930,6 @@ describe('LiquidGlassDock hover magnification', () => {
         theme: 'dark' as const,
         onDockAction: vi.fn(),
         onUpdateDockConfig: vi.fn(),
-        onToggleEco: vi.fn(),
-        onPickApp: vi.fn(),
-        onOpenControlCenter: vi.fn(),
         onHoverInteractive: vi.fn(),
       };
       const { rerender } = render(React.createElement(LiquidGlassDock, props));
@@ -809,7 +942,7 @@ describe('LiquidGlassDock hover magnification', () => {
       };
 
       hoverIcon();
-      expect(icon.style.transform).toContain('scale(1.320)');
+      expect(icon.style.transform).toContain('scale(1.180)');
 
       const tuckedRuntime = { ...runtime, dockPeeked: false };
       rerender(React.createElement(LiquidGlassDock, {
@@ -817,14 +950,14 @@ describe('LiquidGlassDock hover magnification', () => {
         runtime: tuckedRuntime,
         visibilityState: resolveDockVisibilityState(config.dock, tuckedRuntime),
       }));
-      expect(icon.style.transform).toContain('scale(1)');
+      expect(icon.style.transform).toBe('');
 
       rerender(React.createElement(LiquidGlassDock, {
         ...props,
         runtime: { ...runtime, effectivePerformanceMode: 'ultraLight' },
       }));
       hoverIcon();
-      expect(icon.style.transform).toContain('scale(1)');
+      expect(icon.style.transform).toBe('');
     } finally {
       vi.useRealTimers();
     }
@@ -832,6 +965,61 @@ describe('LiquidGlassDock hover magnification', () => {
 });
 
 describe('LiquidGlassDock Multi-Window Switcher, Matching Isolation, Auto-Shrink & Ungrouped Mode', () => {
+  it('uses the last captured thumbnail after the window is minimized and hovered again', async () => {
+    vi.useFakeTimers();
+    const image = 'data:image/jpeg;base64,fixture';
+    const getDockWindowPreviews = vi.fn().mockResolvedValue({ '1101': image });
+    vi.stubGlobal('liquidAPI', { getDockWindowPreviews });
+
+    try {
+      const demo = createDemoBundle(1280, 800);
+      const chrome: DockRunningWindow = {
+        hwnd: '1101',
+        pid: 2201,
+        processName: 'chrome',
+        exePath: 'C:\\Apps\\chrome.exe',
+        title: 'HCMUS Portal - Google Chrome',
+        isActive: true,
+        isMinimized: false,
+      };
+      const props: React.ComponentProps<typeof LiquidGlassDock> = {
+        config: { ...demo.config, dock: { ...demo.config.dock, pinnedItems: [] } },
+        dockApps: { pinned: [], running: [chrome] },
+        runtime: demo.runtime,
+        visibilityState: 'visible',
+        theme: 'dark',
+        onDockAction: vi.fn(),
+        onUpdateDockConfig: vi.fn(),
+        onHoverInteractive: vi.fn(),
+      };
+      const { rerender } = render(React.createElement(LiquidGlassDock, props));
+      fireEvent.pointerEnter(screen.getByRole('button', { name: 'Google Chrome' }));
+      await act(async () => { vi.advanceTimersByTime(170); });
+
+      const dialog = screen.getByRole('dialog', { name: 'Danh sách cửa sổ Google Chrome' });
+      expect(getDockWindowPreviews).toHaveBeenCalledWith(['1101']);
+      expect(dialog.querySelector('img')?.getAttribute('src')).toBe(image);
+
+      fireEvent.keyDown(window, { key: 'Escape' });
+      act(() => { vi.advanceTimersByTime(200); });
+      rerender(React.createElement(LiquidGlassDock, {
+        ...props,
+        dockApps: { pinned: [], running: [{ ...chrome, isActive: false, isMinimized: true }] },
+      }));
+      fireEvent.pointerEnter(screen.getByRole('button', { name: 'Google Chrome' }));
+      await act(async () => { vi.advanceTimersByTime(170); });
+
+      const minimizedDialog = screen.getByRole('dialog', { name: 'Danh sách cửa sổ Google Chrome' });
+      expect(getDockWindowPreviews).toHaveBeenCalledTimes(2);
+      expect(getDockWindowPreviews).toHaveBeenLastCalledWith(['1101']);
+      expect(minimizedDialog.querySelector('img')?.getAttribute('src')).toBe(image);
+      expect(within(minimizedDialog).getByText('Ảnh gần nhất')).toBeTruthy();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
   it('never swallows running windows whose title mentions "Chrome" or "Antigravity" into pinned Chrome/Antigravity', () => {
     const demo = createDemoBundle(1920, 1080);
     const onDockAction = vi.fn();
@@ -886,9 +1074,6 @@ describe('LiquidGlassDock Multi-Window Switcher, Matching Isolation, Auto-Shrink
         onDockAction,
         onUpdateDockConfig: vi.fn(),
         onApplyScene: vi.fn(),
-        onToggleEco: vi.fn(),
-        onPickApp: vi.fn(),
-        onOpenControlCenter: vi.fn(),
         onHoverInteractive: vi.fn(),
       }),
     );
@@ -949,9 +1134,6 @@ describe('LiquidGlassDock Multi-Window Switcher, Matching Isolation, Auto-Shrink
       onDockAction,
       onUpdateDockConfig: vi.fn(),
       onApplyScene: vi.fn(),
-      onToggleEco: vi.fn(),
-      onPickApp: vi.fn(),
-      onOpenControlCenter: vi.fn(),
       onHoverInteractive: vi.fn(),
     };
 
@@ -1095,9 +1277,6 @@ describe('LiquidGlassDock Multi-Window Switcher, Matching Isolation, Auto-Shrink
       onDockAction: vi.fn(),
       onUpdateDockConfig: vi.fn(),
       onApplyScene: vi.fn(),
-      onToggleEco: vi.fn(),
-      onPickApp: vi.fn(),
-      onOpenControlCenter: vi.fn(),
       onHoverInteractive: vi.fn(),
     };
 
@@ -1241,9 +1420,6 @@ describe('LiquidGlassDock Multi-Window Switcher, Matching Isolation, Auto-Shrink
           onDockAction,
           onUpdateDockConfig: vi.fn(),
           onApplyScene: vi.fn(),
-          onToggleEco: vi.fn(),
-          onPickApp: vi.fn(),
-          onOpenControlCenter: vi.fn(),
           onPopoverOpenChange,
           onHoverInteractive,
         }),
@@ -1259,8 +1435,8 @@ describe('LiquidGlassDock Multi-Window Switcher, Matching Isolation, Auto-Shrink
 
       expect(chromeBtn.textContent).toContain('3');
       expect(terminalBtn.textContent).toContain('2');
-      expect(chromeSlot.querySelectorAll('.liquid-dock-dot').length).toBe(3);
-      expect(terminalSlot.querySelectorAll('.liquid-dock-dot').length).toBe(2);
+      expect(chromeSlot.querySelectorAll('.liquid-dock-indicator[data-running="true"]')).toHaveLength(1);
+      expect(terminalSlot.querySelectorAll('.liquid-dock-indicator[data-running="true"]')).toHaveLength(1);
 
       // Middle-click (onAuxClick button: 1) spawns a brand-new window via 'launch'
       fireEvent(
@@ -1457,9 +1633,6 @@ describe('LiquidGlassDock Multi-Window Switcher, Matching Isolation, Auto-Shrink
         onDockAction,
         onUpdateDockConfig: vi.fn(),
         onApplyScene: vi.fn(),
-        onToggleEco: vi.fn(),
-        onPickApp: vi.fn(),
-        onOpenControlCenter: vi.fn(),
         onHoverInteractive: vi.fn(),
       }),
     );
@@ -1544,9 +1717,6 @@ describe('LiquidGlassDock Multi-Window Switcher, Matching Isolation, Auto-Shrink
         monitorSize: { width: 1920, height: 1080 },
         onDockAction,
         onUpdateDockConfig,
-        onToggleEco: vi.fn(),
-        onPickApp: vi.fn(),
-        onOpenControlCenter: vi.fn(),
         onPopoverOpenChange,
         onHoverInteractive,
       }),
@@ -1556,6 +1726,7 @@ describe('LiquidGlassDock Multi-Window Switcher, Matching Isolation, Auto-Shrink
     expect(screen.queryByRole('group', { name: 'Chuyển Scene nhanh' })).toBeNull();
     expect(screen.queryByRole('button', { name: /Showcase/i })).toBeNull();
     expect(screen.queryByRole('button', { name: /Zen/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Ghim ứng dụng mới' })).toBeNull();
 
     const getSlotOrder = () =>
       Array.from(container.querySelectorAll('[data-dock-slot-id]')).map((el) =>
@@ -1636,9 +1807,6 @@ describe('LiquidGlassDock Multi-Window Switcher, Matching Isolation, Auto-Shrink
         monitorSize: { width: 1920, height: 1080 },
         onDockAction,
         onUpdateDockConfig,
-        onToggleEco: vi.fn(),
-        onPickApp: vi.fn(),
-        onOpenControlCenter: vi.fn(),
         onPopoverOpenChange,
         onHoverInteractive,
       }),
@@ -1756,9 +1924,6 @@ describe('LiquidGlassDock Multi-Window Switcher, Matching Isolation, Auto-Shrink
         monitorSize: { width: 1920, height: 1080 },
         onDockAction: vi.fn(),
         onUpdateDockConfig: vi.fn(),
-        onToggleEco: vi.fn(),
-        onPickApp: vi.fn(),
-        onOpenControlCenter: vi.fn(),
         onSystemControl,
         onHoverInteractive: vi.fn(),
       }),

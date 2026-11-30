@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Windows.Automation;
 using Microsoft.Win32;
 
 namespace LiquidBridge
@@ -279,6 +280,53 @@ namespace LiquidBridge
             }
 
             EmitTaskbarState(true, effectiveAutoHide, normalizedStyle, centerAlign, compactSearch);
+        }
+
+        public void OpenTrayOverflow()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+                if (IsTaskbarHidden || QueryAutoHide())
+                {
+                    PeekTaskbar(DefaultPeekDurationMs);
+                }
+
+                try
+                {
+                    IntPtr taskbar = FindWindow("Shell_TrayWnd", null);
+                    if (taskbar == IntPtr.Zero)
+                    {
+                        return;
+                    }
+                    AutomationElement root = AutomationElement.FromHandle(taskbar);
+                    Condition chevron = new AndCondition(
+                        new PropertyCondition(AutomationElement.AutomationIdProperty, "SystemTrayIcon"),
+                        new PropertyCondition(AutomationElement.ClassNameProperty, "SystemTray.NormalButton"));
+                    for (int attempt = 0; attempt < 3 && !_disposed; attempt++)
+                    {
+                        if (attempt > 0)
+                        {
+                            Thread.Sleep(100);
+                        }
+                        AutomationElementCollection matches = root.FindAll(TreeScope.Descendants, chevron);
+                        object pattern;
+                        if (matches.Count == 1 && !matches[0].Current.IsOffscreen &&
+                            matches[0].TryGetCurrentPattern(InvokePattern.Pattern, out pattern))
+                        {
+                            ((InvokePattern)pattern).Invoke();
+                            return;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Program.EmitError("taskbar", "OpenTrayOverflow failed: " + ex.Message);
+                }
+            });
         }
 
         public void PeekTaskbar(int durationMs)

@@ -447,6 +447,15 @@ namespace LiquidBridge
                 return;
             }
 
+            if (string.Equals(normalized, "openTrayOverflow", StringComparison.OrdinalIgnoreCase))
+            {
+                if (taskbar != null)
+                {
+                    taskbar.OpenTrayOverflow();
+                }
+                return;
+            }
+
             if (string.Equals(normalized, "peekTaskbar", StringComparison.OrdinalIgnoreCase))
             {
                 if (taskbar != null)
