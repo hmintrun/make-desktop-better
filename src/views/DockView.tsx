@@ -3,6 +3,7 @@ import type {
   AppConfig,
   AudioSpectrumState,
   DisplayInfo,
+  DockActionPayload,
   DockAppsSnapshot,
   DockConfig,
   DockPinnedItem,
@@ -659,7 +660,7 @@ export function DockView({ previewMode = false }: DockViewProps) {
   const handleDockAction = useCallback(
     (
       action: 'activate' | 'focus' | 'launch' | 'close' | 'openStart',
-      payload?: { hwnd?: string; exePath?: string; args?: string },
+      payload?: DockActionPayload,
     ) => {
       if (isElectron && window.liquidAPI) {
         window.liquidAPI.dockAction(action, payload);

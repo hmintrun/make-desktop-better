@@ -17,6 +17,7 @@ import type {
   AudioSpectrumState,
   BuiltinSceneId,
   DisplayInfo,
+  DockActionPayload,
   DockAppsSnapshot,
   DockPinnedItem,
   InitialStatePayload,
@@ -1622,15 +1623,15 @@ function registerIpcHandlers(): void {
     (
       _event,
       action: 'activate' | 'focus' | 'launch' | 'close' | 'openStart',
-      payload?: { hwnd?: string; exePath?: string; args?: string }
+      payload?: DockActionPayload
     ) => {
       switch (action) {
         case 'activate':
-          bridge.dockActivate(payload?.hwnd, payload?.exePath, payload?.args);
+          bridge.dockActivate(payload?.hwnd, payload?.exePath, payload?.args, payload?.acknowledgeAttention);
           break;
         case 'focus':
           if (payload?.hwnd) {
-            bridge.dockFocus(payload.hwnd);
+            bridge.dockFocus(payload.hwnd, payload.acknowledgeAttention);
           }
           break;
         case 'launch':

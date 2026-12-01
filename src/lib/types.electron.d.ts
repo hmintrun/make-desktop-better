@@ -87,12 +87,20 @@ export interface DockRunningWindow {
   title: string;
   isActive: boolean;
   isMinimized: boolean;
+  attentionToken?: number;
   iconDataUrl?: string | null;
 }
 
 export interface DockAppsSnapshot {
   pinned: DockPinnedItem[];
   running: DockRunningWindow[];
+}
+
+export interface DockActionPayload {
+  hwnd?: string;
+  exePath?: string;
+  args?: string;
+  acknowledgeAttention?: number[];
 }
 
 export type TrayIconActionKind = 'leftClick' | 'doubleClick' | 'rightClick' | 'middleClick';
@@ -117,6 +125,7 @@ export interface DockConfig {
   mode: DockMode;
   iconStyle: DockIconStyle;
   magnification: boolean;
+  attentionBounce?: boolean;
   showRunningApps: boolean;
   showSceneSwitcher: boolean;
   groupWindows?: boolean;
@@ -360,7 +369,7 @@ export interface LiquidAPI {
   applyScene(scene: Exclude<SceneId, 'custom'>): Promise<AppConfig>;
   dockAction(
     action: 'activate' | 'focus' | 'launch' | 'close' | 'openStart',
-    payload?: { hwnd?: string; exePath?: string; args?: string },
+    payload?: DockActionPayload,
   ): void;
   pickDockApp(): Promise<DockPinnedItem | null>;
   requestDockApps(): void;

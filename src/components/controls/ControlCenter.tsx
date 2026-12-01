@@ -191,6 +191,7 @@ const DEFAULT_DOCK: DockConfig = {
   mode: 'smart',
   iconStyle: 'squircle-color',
   magnification: true,
+  attentionBounce: true,
   showRunningApps: true,
   showSceneSwitcher: false,
   groupWindows: true,
@@ -1035,6 +1036,11 @@ export const ControlCenter = React.memo(function ControlCenter({
                       checked: dock.magnification,
                     },
                     {
+                      key: 'attentionBounce' as const,
+                      label: 'Nhảy icon khi có thông báo',
+                      checked: dock.attentionBounce !== false,
+                    },
+                    {
                       key: 'showRunningApps' as const,
                       label: 'Hiện app đang chạy',
                       checked: dock.showRunningApps,
@@ -1043,6 +1049,7 @@ export const ControlCenter = React.memo(function ControlCenter({
                     <button
                       key={item.key}
                       type="button"
+                      aria-pressed={item.checked}
                       onPointerDown={(e) => e.stopPropagation()}
                       onClick={() =>
                         onUpdateConfig({

@@ -6,6 +6,7 @@ import type {
   AudioSpectrumState,
   CityResult,
   DisplayInfo,
+  DockActionPayload,
   DockAppsSnapshot,
   DockPinnedItem,
   InitialStatePayload,
@@ -214,7 +215,7 @@ export function createTauriLiquidAPI(): LiquidAPI {
 
     dockAction(
       action: 'activate' | 'focus' | 'launch' | 'close' | 'openStart',
-      payload?: { hwnd?: string; exePath?: string; args?: string },
+      payload?: DockActionPayload,
     ): void {
       invokeFireAndForget('dock_action', {
         action,

@@ -19,6 +19,7 @@ import {
 import type {
   AppConfig,
   AudioSpectrumState,
+  DockActionPayload,
   DockAppsSnapshot,
   DockConfig,
   DockPinnedItem,
@@ -72,7 +73,7 @@ export interface LiquidGlassDockProps {
   telemetry?: Pick<TelemetryState, 'batteryPercent' | 'batteryCharging' | 'batteryAcOnline'> | null;
   onDockAction: (
     action: 'activate' | 'focus' | 'launch' | 'close' | 'openStart',
-    payload?: { hwnd?: string; exePath?: string; args?: string },
+    payload?: DockActionPayload,
   ) => void;
   onTrayIconAction?: (
     id: string,
@@ -201,6 +202,33 @@ interface DragRenderState {
 const DRAG_ACTIVATION_PX = 5;
 const MAX_EXTRA_RUNNING = 32;
 const GENERIC_EXE_STEMS = new Set(['app', 'main', 'launcher', 'setup', 'update']);
+
+function playDockIconClick(button: HTMLButtonElement): void {
+  const icon = button.querySelector<HTMLElement>('.liquid-squircle');
+  if (!icon || typeof icon.animate !== 'function') return;
+
+  const id = 'dock-icon-click';
+  icon.getAnimations().find((animation) => animation.id === id)?.cancel();
+
+  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+    icon.animate([{ opacity: 0.68 }, { opacity: 1 }], {
+      id,
+      duration: 125,
+      easing: 'steps(1, end)',
+    });
+    return;
+  }
+
+  // Keep the pop on the artwork so the button can still magnify independently.
+  icon.animate(
+    [
+      { translate: '0 0', scale: '1', easing: 'ease-out' },
+      { translate: '0 -10px', scale: '1.12', offset: 0.37, easing: 'ease-in-out' },
+      { translate: '0 0', scale: '1' },
+    ],
+    { id, duration: 220 },
+  );
+}
 
 function normalizePath(value?: string): string {
   return (value ?? '').trim().toLowerCase().replace(/\//g, '\\');
@@ -722,6 +750,18 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
   const [pinnedSlotOrder, setPinnedSlotOrder] = useState<string[]>([]);
   const [dragState, setDragState] = useState<DragRenderState | null>(null);
   const [layoutWidths, setLayoutWidths] = useState({ viewport: 0, utilities: 0 });
+  const [acknowledgedAttention, setAcknowledgedAttention] = useState(() => new Set<number>());
+
+  useEffect(() => {
+    setAcknowledgedAttention((previous) => {
+      if (previous.size === 0) return previous;
+      const pending = new Set<number>();
+      for (const { attentionToken } of dockApps.running) {
+        if (attentionToken !== undefined && previous.has(attentionToken)) pending.add(attentionToken);
+      }
+      return pending.size === previous.size ? previous : pending;
+    });
+  }, [dockApps.running]);
 
   const effectiveSystemStatus = systemStatus ?? FALLBACK_SYSTEM_STATUS;
   const volumeLevel = Math.min(1, Math.max(0, audio?.volume ?? 0.68));
@@ -1580,15 +1620,30 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
   );
 
   const handleAppClick = useCallback(
-    (entry: ResolvedDockAppEntry, buttonEl: HTMLElement | null) => {
+    (entry: ResolvedDockAppEntry, buttonEl: HTMLButtonElement) => {
       if (suppressNextClickRef.current) {
         suppressNextClickRef.current = false;
         return;
       }
+      playDockIconClick(buttonEl);
       setContextMenu(null);
       setPopoverOpen(false);
       setTrayOverflowOpen(false);
       setTooltip(null);
+
+      const pending = entry.runningWindows.filter(
+        (win): win is DockRunningWindow & { attentionToken: number } =>
+          win.attentionToken !== undefined && !acknowledgedAttention.has(win.attentionToken),
+      );
+      const pendingWindow = pending[0];
+      if (pendingWindow) {
+        const tokens = pending.map((win) => win.attentionToken);
+        setAcknowledgedAttention((previous) => new Set([...previous, ...tokens]));
+        closeWindowSwitcherImmediate();
+        lastCycledHwndRef.current = { entryId: entry.id, hwnd: pendingWindow.hwnd };
+        onDockAction('focus', { hwnd: pendingWindow.hwnd, acknowledgeAttention: tokens });
+        return;
+      }
 
       if (entry.runningWindows.length >= 2) {
         clearSwitcherOpenTimer();
@@ -1630,6 +1685,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
       });
     },
     [
+      acknowledgedAttention,
       clearSwitcherCloseTimer,
       clearSwitcherOpenTimer,
       closeWindowSwitcherImmediate,
@@ -1644,6 +1700,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
       if (e.button !== 1) return;
       e.preventDefault();
       e.stopPropagation();
+      playDockIconClick(e.currentTarget);
       onDockAction('launch', {
         exePath: entry.primaryWindow?.exePath || entry.targetPath,
         args: entry.args,
@@ -1744,6 +1801,9 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
   }
 
   const isTucked = visibilityState === 'tucked';
+  const attentionBounceEnabled =
+    config.dock.attentionBounce !== false && visibilityState === 'visible' &&
+    !runtime.frozen && !isEcoActive && !dragState;
   const switcherHalfWidth = activeSwitcherEntry?.runningWindows.length === 1 ? 132 : 247;
   const popoverSurfaceClass = isLight
     ? 'bg-white/84 text-slate-900 border-white/80 shadow-[0_10px_28px_-6px_rgba(15,23,42,0.22)]'
@@ -1756,6 +1816,9 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
       !isDragSessionActive &&
       (hoveredItemId === entry.id || windowSwitcher?.entryId === entry.id);
     const winCount = entry.runningWindows.length;
+    const needsAttention = entry.runningWindows.some(
+      ({ attentionToken }) => attentionToken !== undefined && !acknowledgedAttention.has(attentionToken),
+    );
     const rawSubtitle = entry.primaryWindow?.title?.trim();
     const subtitle =
       rawSubtitle && rawSubtitle.toLowerCase() !== entry.name.trim().toLowerCase()
@@ -1801,7 +1864,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
           <button
             ref={registerMagTargetRef(entry.id)}
             type="button"
-            aria-label={ariaText}
+            aria-label={needsAttention ? `${ariaText}, có thông báo` : ariaText}
             aria-current={entry.isActive ? true : undefined}
             onPointerDown={(e) => handleAppPointerDown(e, entry)}
             onMouseDown={(e) => {
@@ -1826,18 +1889,23 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
               touchAction: 'none',
             }}
           >
-            <SquircleAppIcon
-              name={entry.name}
-              processName={entry.processName}
-              targetPath={entry.targetPath}
-              iconKey={entry.iconKey}
-              iconDataUrl={entry.iconDataUrl}
-              iconStyle={config.dock.iconStyle}
-              theme={theme}
-              size={appIconSize}
-              active={entry.isActive}
-              hovered={isHovered || isDraggedSlot}
-            />
+            <span
+              className="liquid-dock-icon-art"
+              data-attention={needsAttention ? (attentionBounceEnabled ? 'bounce' : 'still') : undefined}
+            >
+              <SquircleAppIcon
+                name={entry.name}
+                processName={entry.processName}
+                targetPath={entry.targetPath}
+                iconKey={entry.iconKey}
+                iconDataUrl={entry.iconDataUrl}
+                iconStyle={config.dock.iconStyle}
+                theme={theme}
+                size={appIconSize}
+                active={entry.isActive}
+                hovered={isHovered || isDraggedSlot}
+              />
+            </span>
 
             {winCount >= 2 && (
               <span aria-hidden="true" className="liquid-dock-window-count">{winCount}</span>
@@ -2147,7 +2215,8 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
                 ref={registerMagTargetRef('dock-start')}
                 type="button"
                 aria-label="Windows Start"
-                onClick={() => {
+                onClick={(e) => {
+                  playDockIconClick(e.currentTarget);
                   closeWindowSwitcherImmediate();
                   setContextMenu(null);
                   setPopoverOpen(false);

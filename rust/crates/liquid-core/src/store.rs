@@ -812,6 +812,7 @@ pub fn create_default_config() -> AppConfig {
             mode: DockMode::Smart,
             icon_style: DockIconStyle::SquircleColor,
             magnification: true,
+            attention_bounce: Some(true),
             show_running_apps: true,
             show_scene_switcher: false,
             group_windows: Some(true),
@@ -1214,6 +1215,12 @@ fn sanitize_dock(raw: Option<&Value>, fallback: &DockConfig) -> DockConfig {
             .get("magnification")
             .and_then(Value::as_bool)
             .unwrap_or(fallback.magnification),
+        attention_bounce: Some(
+            obj.get("attentionBounce")
+                .and_then(Value::as_bool)
+                .or(fallback.attention_bounce)
+                .unwrap_or(true),
+        ),
         show_running_apps: obj
             .get("showRunningApps")
             .and_then(Value::as_bool)

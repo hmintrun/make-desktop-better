@@ -31,6 +31,7 @@ import {
 import { DesktopView, createDemoBundle } from '../src/views/DesktopView';
 import { IslandView } from '../src/views/IslandView';
 import { DockView } from '../src/views/DockView';
+import { LiquidGlassDock, type LiquidGlassDockProps } from '../src/components/dock/LiquidGlassDock';
 import type { InitialStatePayload, LiquidAPI } from '../src/lib/types';
 
 function makeInitialStatePayload(): InitialStatePayload {
@@ -725,5 +726,64 @@ describe('WebView2 Interactive Hit-Test Rect Reporting across Views', () => {
     await waitFor(() => {
       expect(reportRectsMock.mock.calls.at(-1)).toEqual(['dock', []]);
     });
+  });
+});
+
+describe('Dock app attention', () => {
+  afterEach(cleanup);
+
+  it('opens the window requesting attention and only dismisses the acknowledged notification', () => {
+    const { config, runtime } = makeInitialStatePayload();
+    const discord = {
+      hwnd: '1', pid: 1, processName: 'Discord', exePath: 'Discord.exe',
+      title: 'Discord', isActive: false, isMinimized: false,
+    };
+    const requestingWindow = { ...discord, hwnd: '2', isMinimized: true, attentionToken: 41 };
+    const onDockAction = vi.fn();
+    const props: LiquidGlassDockProps = {
+      config: { ...config, dock: { ...config.dock, pinnedItems: [], groupWindows: true } },
+      runtime: { ...runtime, effectivePerformanceMode: 'balanced', frozen: false },
+      dockApps: { pinned: [], running: [discord, requestingWindow] },
+      visibilityState: 'visible',
+      theme: 'dark',
+      onDockAction,
+      onUpdateDockConfig: vi.fn(),
+      onHoverInteractive: vi.fn(),
+    };
+    const { rerender } = render(React.createElement(LiquidGlassDock, props));
+    const appName = /^Discord \(2 cửa sổ\)/i;
+    const attention = () => screen.getByRole('button', { name: appName })
+      .querySelector('.liquid-dock-icon-art')?.getAttribute('data-attention');
+
+    expect(attention()).toBe('bounce');
+    fireEvent.click(screen.getByRole('button', { name: appName }));
+    expect(onDockAction).toHaveBeenCalledOnce();
+    expect(onDockAction).toHaveBeenCalledWith('focus', { hwnd: '2', acknowledgeAttention: [41] });
+    expect(attention()).toBeNull();
+
+    rerender(React.createElement(LiquidGlassDock, {
+      ...props,
+      dockApps: { pinned: [], running: [discord, { ...requestingWindow }] },
+    }));
+    expect(attention()).toBeNull();
+
+    const newNotification = {
+      ...props,
+      dockApps: { pinned: [], running: [discord, { ...requestingWindow, attentionToken: 42 }] },
+    };
+    rerender(React.createElement(LiquidGlassDock, newNotification));
+    expect(attention()).toBe('bounce');
+
+    rerender(React.createElement(LiquidGlassDock, {
+      ...newNotification,
+      runtime: { ...props.runtime, effectivePerformanceMode: 'ultraLight' },
+    }));
+    expect(attention()).toBe('still');
+
+    rerender(React.createElement(LiquidGlassDock, {
+      ...newNotification,
+      config: { ...props.config, dock: { ...props.config.dock, attentionBounce: false } },
+    }));
+    expect(attention()).toBe('still');
   });
 });

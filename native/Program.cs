@@ -644,6 +644,8 @@ namespace LiquidBridge
             }
             if (string.Equals(cmd, "dockActivate", StringComparison.OrdinalIgnoreCase))
             {
+                object attention;
+                if (msg.TryGetValue("acknowledgeAttention", out attention)) dockTracker.AcknowledgeAttention(attention);
                 IntPtr hwnd = msg.ContainsKey("hwnd") ? ParseHwnd(msg["hwnd"]) : IntPtr.Zero;
                 string exePath = msg.ContainsKey("exePath")
                     ? ReadString(msg, "exePath", "")
@@ -654,6 +656,8 @@ namespace LiquidBridge
             }
             if (string.Equals(cmd, "dockFocus", StringComparison.OrdinalIgnoreCase))
             {
+                object attention;
+                if (msg.TryGetValue("acknowledgeAttention", out attention)) dockTracker.AcknowledgeAttention(attention);
                 IntPtr hwnd = msg.ContainsKey("hwnd") ? ParseHwnd(msg["hwnd"]) : IntPtr.Zero;
                 dockTracker.FocusWindow(hwnd);
                 return;

@@ -16,12 +16,14 @@ use std::mem::size_of;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::UNIX_EPOCH;
 
-use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, RECT, TRUE, WPARAM};
+use windows::core::{w, Interface, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, BOOL, HANDLE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
@@ -35,6 +37,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
@@ -61,6 +64,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_GETICON, WM_QUIT, WM_TIMER, WS_CAPTION,
     WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow, DestroyWindow, RegisterClassW,
+    RegisterShellHookWindow, RegisterWindowMessageW, HMENU, HSHELL_REDRAW, HSHELL_WINDOWACTIVATED,
+    HSHELL_WINDOWDESTROYED, WNDCLASSW, WS_POPUP,
+};
 
 use crate::window_pinner::{is_ignored_window_class, WindowPinner};
 
@@ -72,6 +80,11 @@ const MAX_UWP_PID_CACHE_ENTRIES: usize = 256;
 const WM_DOCK_CONFIG_CHANGED: u32 = WM_APP + 1;
 const WM_DOCK_FORCE_SNAPSHOT: u32 = WM_APP + 2;
 const WM_DOCK_WAKE: u32 = WM_APP + 3;
+const WM_DOCK_SHELL_EVENT: u32 = WM_APP + 4;
+const HSHELL_HIGHBIT: u32 = 0x8000;
+const HSHELL_FLASH: u32 = HSHELL_REDRAW | HSHELL_HIGHBIT;
+const HSHELL_RUDEAPPACTIVATED: u32 = HSHELL_WINDOWACTIVATED | HSHELL_HIGHBIT;
+static SHELL_HOOK_MESSAGE: OnceLock<u32> = OnceLock::new();
 
 const IGNORED_WINDOW_TITLES: &[&str] = &[
     "Program Manager",
@@ -276,6 +289,39 @@ struct PinnedCache {
     items: Vec<DockPinnedItem>,
 }
 
+#[derive(Default)]
+struct WindowAttention {
+    pending: HashMap<isize, u32>,
+    last_token: u32,
+}
+
+impl WindowAttention {
+    fn mark(&mut self, hwnd: isize) -> bool {
+        if self.pending.contains_key(&hwnd) {
+            return false;
+        }
+        self.last_token = self.last_token.wrapping_add(1);
+        self.pending.insert(hwnd, self.last_token);
+        true
+    }
+
+    fn acknowledge(&mut self, tokens: &[u32]) {
+        self.pending.retain(|_, token| !tokens.contains(token));
+    }
+
+    fn apply_to(&mut self, windows: &mut [DockRunningWindow]) {
+        self.pending.retain(|hwnd, token| {
+            let hwnd = hwnd.to_string();
+            if let Some(window) = windows.iter_mut().find(|w| w.hwnd == hwnd && !w.is_active) {
+                window.attention_token = Some(*token);
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
 struct TrackerShared {
     pinner: Option<Arc<WindowPinner>>,
     self_pid: u32,
@@ -287,6 +333,7 @@ struct TrackerShared {
     icon_cache: Mutex<LruCache<String, Option<String>>>,
     uwp_pid_cache: Mutex<HashMap<isize, u32>>,
     pinned_cache: Mutex<PinnedCache>,
+    attention: Mutex<WindowAttention>,
     last_emitted_sig: Mutex<String>,
 }
 
@@ -295,6 +342,7 @@ struct HookPumpState {
     hooks: Vec<HWINEVENTHOOK>,
     debounce_timer_id: usize,
     reconcile_timer_id: usize,
+    shell_hook_window: HWND,
 }
 
 impl HookPumpState {
@@ -304,6 +352,7 @@ impl HookPumpState {
             hooks: Vec::new(),
             debounce_timer_id: 0,
             reconcile_timer_id: 0,
+            shell_hook_window: HWND::default(),
         }
     }
 
@@ -330,6 +379,9 @@ impl HookPumpState {
 
     fn sync_hooks_and_timers(&mut self, enabled: bool) {
         if enabled {
+            if self.shell_hook_window.0.is_null() {
+                self.shell_hook_window = create_shell_hook_window().unwrap_or_default();
+            }
             if self.hooks.is_empty() {
                 let ranges = [
                     (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
@@ -371,6 +423,20 @@ impl HookPumpState {
     }
 
     fn teardown(&mut self) {
+        if !self.shell_hook_window.0.is_null() {
+            // SAFETY: The shell hook window belongs to this message-pump thread.
+            unsafe {
+                let _ = DeregisterShellHookWindow(self.shell_hook_window);
+                let _ = DestroyWindow(self.shell_hook_window);
+            }
+            self.shell_hook_window = HWND::default();
+        }
+        self.shared
+            .attention
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .clear();
         self.cancel_debounce();
         if self.reconcile_timer_id != 0 {
             // SAFETY: Kills the reconciliation timer created on this thread.
@@ -421,6 +487,7 @@ impl DockAppTracker {
                     last_dir_sig: String::new(),
                     items: Vec::new(),
                 }),
+                attention: Mutex::new(WindowAttention::default()),
                 last_emitted_sig: Mutex::new(String::new()),
             }),
         }
@@ -477,6 +544,16 @@ impl DockAppTracker {
 
     /// Dispatches a high-level [`DockAction`] payload.
     pub fn execute_action(&self, action: DockAction, payload: &DockActionPayload) {
+        if matches!(action, DockAction::Activate | DockAction::Focus)
+            && !payload.acknowledge_attention.is_empty()
+        {
+            self.shared
+                .attention
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .acknowledge(&payload.acknowledge_attention);
+            self.wake_if_tracking();
+        }
         let hwnd = payload
             .hwnd
             .as_deref()
@@ -858,6 +935,18 @@ fn dock_pump_thread(shared: Arc<TrackerShared>, ready_tx: mpsc::SyncSender<u32>)
                         });
                     }
                 }
+                WM_DOCK_SHELL_EVENT => {
+                    let hwnd = HWND(msg.lParam.0 as *mut c_void);
+                    if shared.tracking_enabled.load(Ordering::Acquire)
+                        && update_window_attention(&shared, msg.wParam.0 as u32, hwnd)
+                    {
+                        ACTIVE_DOCK_PUMP.with(|slot| {
+                            if let Some(state) = slot.borrow_mut().as_mut() {
+                                state.arm_debounce();
+                            }
+                        });
+                    }
+                }
                 WM_TIMER => {
                     let timer_id = msg.wParam.0;
                     let mut should_scan = false;
@@ -888,6 +977,79 @@ fn dock_pump_thread(shared: Arc<TrackerShared>, ready_tx: mpsc::SyncSender<u32>)
             state.teardown();
         }
     });
+}
+
+fn create_shell_hook_window() -> Option<HWND> {
+    // SAFETY: Register an invisible top-level window on the tracker's existing pump.
+    unsafe {
+        if *SHELL_HOOK_MESSAGE.get_or_init(|| RegisterWindowMessageW(w!("SHELLHOOK"))) == 0 {
+            return None;
+        }
+        let instance = GetModuleHandleW(PCWSTR::null()).ok()?;
+        let class_name = w!("LiquidStudioDockAttention");
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(dock_shell_window_proc),
+            hInstance: instance.into(),
+            lpszClassName: class_name,
+            ..WNDCLASSW::default()
+        };
+        let _ = RegisterClassW(&class);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class_name,
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            HWND::default(),
+            HMENU::default(),
+            instance,
+            None,
+        )
+        .ok()?;
+        if RegisterShellHookWindow(hwnd).as_bool() {
+            Some(hwnd)
+        } else {
+            let _ = DestroyWindow(hwnd);
+            None
+        }
+    }
+}
+
+unsafe extern "system" fn dock_shell_window_proc(
+    hwnd: HWND,
+    message: u32,
+    code: WPARAM,
+    target: LPARAM,
+) -> LRESULT {
+    if SHELL_HOOK_MESSAGE.get() == Some(&message) {
+        if matches!(
+            code.0 as u32,
+            HSHELL_FLASH
+                | HSHELL_WINDOWACTIVATED
+                | HSHELL_RUDEAPPACTIVATED
+                | HSHELL_WINDOWDESTROYED
+        ) {
+            // Queue the work to avoid re-entering tracker state from a window procedure.
+            let _ = PostThreadMessageW(GetCurrentThreadId(), WM_DOCK_SHELL_EVENT, code, target);
+        }
+        return LRESULT(0);
+    }
+    DefWindowProcW(hwnd, message, code, target)
+}
+
+fn update_window_attention(shared: &TrackerShared, code: u32, hwnd: HWND) -> bool {
+    let mut attention = shared.attention.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: These queries accept any HWND sent by the shell, including a stale handle.
+    if code == HSHELL_FLASH {
+        if unsafe { hwnd != GetForegroundWindow() && IsWindowVisible(hwnd).as_bool() } {
+            return attention.mark(hwnd.0 as isize);
+        }
+        return false;
+    }
+    attention.pending.remove(&(hwnd.0 as isize)).is_some()
 }
 
 unsafe extern "system" fn dock_win_event_callback(
@@ -939,7 +1101,12 @@ fn emit_snapshot_if_needed(shared: &Arc<TrackerShared>, force_emit: bool) {
 
 fn collect_snapshot_internal(shared: &Arc<TrackerShared>) -> (DockAppsSnapshot, String) {
     let pinned = scan_pinned_shortcuts(shared);
-    let running = scan_running_windows(shared);
+    let mut running = scan_running_windows(shared);
+    shared
+        .attention
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .apply_to(&mut running);
 
     let mut sig = String::with_capacity(1024);
     sig.push_str("P:");
@@ -968,6 +1135,10 @@ fn collect_snapshot_internal(shared: &Arc<TrackerShared>) -> (DockAppsSnapshot, 
         sig.push(if win.is_active { '1' } else { '0' });
         sig.push('|');
         sig.push(if win.is_minimized { '1' } else { '0' });
+        if let Some(token) = win.attention_token {
+            sig.push('|');
+            sig.push_str(&token.to_string());
+        }
         sig.push(';');
     }
 
@@ -1411,6 +1582,7 @@ unsafe extern "system" fn enum_running_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
         state.windows.push(DockRunningWindow {
             hwnd: hwnd_raw.to_string(),
             pid: effective_pid,
+            attention_token: None,
             process_name,
             exe_path,
             title,

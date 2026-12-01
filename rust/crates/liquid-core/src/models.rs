@@ -403,6 +403,8 @@ pub struct DockRunningWindow {
     pub is_active: bool,
     pub is_minimized: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_token: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_data_url: Option<String>,
 }
 
@@ -460,6 +462,8 @@ pub struct DockActionPayload {
     pub exe_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acknowledge_attention: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,6 +473,8 @@ pub struct DockConfig {
     pub mode: DockMode,
     pub icon_style: DockIconStyle,
     pub magnification: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_bounce: Option<bool>,
     pub show_running_apps: bool,
     pub show_scene_switcher: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

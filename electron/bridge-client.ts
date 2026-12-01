@@ -393,20 +393,22 @@ export class BridgeClient extends EventEmitter {
     this.sendCommand({ cmd: 'requestDockApps' });
   }
 
-  dockActivate(hwnd?: string, exePath?: string, args?: string): void {
+  dockActivate(hwnd?: string, exePath?: string, args?: string, acknowledgeAttention?: number[]): void {
     this.sendCommand({
       cmd: 'dockActivate',
       hwnd: hwnd ?? '',
       exePath: exePath ?? '',
       args: args ?? '',
+      acknowledgeAttention,
     });
   }
 
-  dockFocus(hwnd?: string): void {
+  dockFocus(hwnd?: string, acknowledgeAttention?: number[]): void {
     if (!hwnd) return;
     this.sendCommand({
       cmd: 'dockFocus',
       hwnd: String(hwnd),
+      acknowledgeAttention,
     });
   }
 

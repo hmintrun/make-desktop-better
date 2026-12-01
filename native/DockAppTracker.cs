@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -9,6 +10,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Text;
 using System.Threading;
+using System.Windows.Forms;
 
 namespace LiquidBridge
 {
@@ -302,6 +304,9 @@ namespace LiquidBridge
         private readonly object _sync = new object();
         private readonly object _iconLock = new object();
         private readonly object _uwpLock = new object();
+        private readonly object _attentionLock = new object();
+        private readonly Dictionary<IntPtr, uint> _attentionByWindow = new Dictionary<IntPtr, uint>();
+        private uint _lastAttentionToken;
         private readonly Dictionary<string, string> _iconCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<IntPtr, uint> _uwpPidCache = new Dictionary<IntPtr, uint>();
         private readonly ManualResetEventSlim _shutdownEvent = new ManualResetEventSlim(false);
@@ -420,59 +425,265 @@ namespace LiquidBridge
 
         private void PollLoop()
         {
+            try
+            {
+                RunPollLoop();
+            }
+            catch (ObjectDisposedException)
+            {
+                if (!_disposed) throw;
+            }
+        }
+
+        private void RunPollLoop()
+        {
             WaitHandle[] waitHandles = new WaitHandle[]
             {
                 _shutdownEvent.WaitHandle,
                 _wakeEvent.WaitHandle
             };
 
-            while (!_shutdownEvent.IsSet && !_disposed)
+            // Hold the handles open for the native message wait even if shutdown times out joining this thread.
+            var shutdownHandle = _shutdownEvent.WaitHandle.SafeWaitHandle;
+            var wakeHandle = _wakeEvent.WaitHandle.SafeWaitHandle;
+            bool shutdownRef = false;
+            bool wakeRef = false;
+            try
             {
-                _wakeEvent.Reset();
-
-                bool forceEmit = _snapshotRequested;
-                _snapshotRequested = false;
-
-                if (_trackingEnabled || forceEmit)
+                shutdownHandle.DangerousAddRef(ref shutdownRef);
+                wakeHandle.DangerousAddRef(ref wakeRef);
+                IntPtr[] nativeHandles = { shutdownHandle.DangerousGetHandle(), wakeHandle.DangerousGetHandle() };
+                using (var shell = new DockAttentionWindow(this))
                 {
-                    try
+                    while (!_disposed)
                     {
-                        string sig;
-                        Dictionary<string, object> snap = CollectSnapshotInternal(out sig);
-                        if (forceEmit || !string.Equals(sig, _lastEmittedSig, StringComparison.Ordinal))
+                        _wakeEvent.Reset();
+                        bool tracking = _trackingEnabled;
+                        shell.SetEnabled(tracking);
+
+                        bool forceEmit = _snapshotRequested;
+                        _snapshotRequested = false;
+
+                        if (tracking || forceEmit)
                         {
-                            _lastEmittedSig = sig;
-                            Program.EmitEnvelope("dockApps", snap);
+                            try
+                            {
+                                string sig;
+                                Dictionary<string, object> snap = CollectSnapshotInternal(out sig);
+                                if (forceEmit || !string.Equals(sig, _lastEmittedSig, StringComparison.Ordinal))
+                                {
+                                    _lastEmittedSig = sig;
+                                    Program.EmitEnvelope("dockApps", snap);
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                Program.EmitError("dock", ex.Message);
+                            }
+                        }
+
+                        if (_disposed) break;
+
+                        if (shell.IsRegistered)
+                        {
+                            shell.WaitForWork(waitHandles, nativeHandles);
+                        }
+                        else
+                        {
+                            WaitHandle.WaitAny(waitHandles, tracking ? PollIntervalMs : Timeout.Infinite);
                         }
                     }
-                    catch (Exception ex)
-                    {
-                        Program.EmitError("dock", ex.Message);
-                    }
                 }
+            }
+            finally
+            {
+                if (wakeRef) wakeHandle.DangerousRelease();
+                if (shutdownRef) shutdownHandle.DangerousRelease();
+            }
+        }
 
-                if (_shutdownEvent.IsSet || _disposed)
-                {
-                    break;
-                }
+        private sealed class DockAttentionWindow : NativeWindow, IDisposable
+        {
+            private const int ShellFlash = 0x8006;
+            private const int ShellWindowActivated = 4;
+            private const int ShellRudeAppActivated = 0x8004;
+            private const int ShellWindowDestroyed = 2;
+            private const uint QsAllInput = 0x04FF;
+            private const uint MwmoInputAvailable = 0x0004;
+            private const uint PmRemove = 0x0001;
+            private const uint WaitFailed = 0xFFFFFFFF;
 
-                if (_trackingEnabled)
+            [StructLayout(LayoutKind.Sequential)]
+            private struct NativeMessage
+            {
+                public IntPtr Hwnd;
+                public uint Message;
+                public IntPtr WParam;
+                public IntPtr LParam;
+                public uint Time;
+                public Point Point;
+                public uint Private;
+            }
+
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+            private static extern int RegisterWindowMessage(string message);
+
+            [DllImport("user32.dll")]
+            private static extern bool RegisterShellHookWindow(IntPtr hwnd);
+
+            [DllImport("user32.dll")]
+            private static extern bool DeregisterShellHookWindow(IntPtr hwnd);
+
+            [DllImport("user32.dll")]
+            private static extern uint MsgWaitForMultipleObjectsEx(uint count, IntPtr[] handles, uint milliseconds, uint mask, uint flags);
+
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+            private static extern bool PeekMessage(out NativeMessage message, IntPtr hwnd, uint min, uint max, uint remove);
+
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+            private static extern IntPtr DispatchMessage(ref NativeMessage message);
+
+            private readonly DockAppTracker _tracker;
+            private readonly int _shellMessage = RegisterWindowMessage("SHELLHOOK");
+            private bool _attemptedRegistration;
+            public bool IsRegistered { get; private set; }
+
+            public DockAttentionWindow(DockAppTracker tracker)
+            {
+                _tracker = tracker;
+            }
+
+            public void SetEnabled(bool enabled)
+            {
+                if (enabled == _attemptedRegistration) return;
+                _attemptedRegistration = enabled;
+                if (!enabled)
                 {
-                    int idx = WaitHandle.WaitAny(waitHandles, PollIntervalMs);
-                    if (idx == 0)
+                    Dispose();
+                    lock (_tracker._attentionLock) _tracker._attentionByWindow.Clear();
+                    return;
+                }
+                if (_shellMessage == 0) return;
+
+                try
+                {
+                    CreateHandle(new CreateParams { ExStyle = (int)(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) });
+                    IsRegistered = RegisterShellHookWindow(Handle);
+                    if (!IsRegistered) DestroyHandle();
+                }
+                catch (System.ComponentModel.Win32Exception ex)
+                {
+                    Program.EmitError("dock", "Shell attention hook: " + ex.Message);
+                }
+            }
+
+            public void WaitForWork(WaitHandle[] handles, IntPtr[] nativeHandles)
+            {
+                int started = Environment.TickCount;
+                int remaining = PollIntervalMs;
+                while (remaining > 0 && !_tracker._disposed)
+                {
+                    uint result = MsgWaitForMultipleObjectsEx((uint)nativeHandles.Length, nativeHandles,
+                        (uint)remaining, QsAllInput, MwmoInputAvailable);
+                    if (result == WaitFailed) WaitHandle.WaitAny(handles, remaining);
+                    if (result != nativeHandles.Length) return;
+
+                    NativeMessage message;
+                    while (!_tracker._disposed && PeekMessage(out message, IntPtr.Zero, 0, 0, PmRemove))
                     {
-                        break;
+                        DispatchMessage(ref message);
+                    }
+                    remaining = PollIntervalMs - unchecked(Environment.TickCount - started);
+                }
+            }
+
+            protected override void WndProc(ref Message message)
+            {
+                if (message.Msg == _shellMessage && IsRegistered)
+                {
+                    switch (message.WParam.ToInt32())
+                    {
+                        case ShellFlash:
+                            _tracker.UpdateAttention(message.LParam, true);
+                            break;
+                        case ShellWindowActivated:
+                        case ShellRudeAppActivated:
+                        case ShellWindowDestroyed:
+                            _tracker.UpdateAttention(message.LParam, false);
+                            break;
+                    }
+                    return;
+                }
+                base.WndProc(ref message);
+            }
+
+            public void Dispose()
+            {
+                if (IsRegistered) DeregisterShellHookWindow(Handle);
+                IsRegistered = false;
+                if (Handle != IntPtr.Zero) DestroyHandle();
+            }
+        }
+
+        private void UpdateAttention(IntPtr hwnd, bool flashing)
+        {
+            if (!_trackingEnabled || _disposed) return;
+            lock (_attentionLock)
+            {
+                if (flashing)
+                {
+                    if (_attentionByWindow.ContainsKey(hwnd) || hwnd == GetForegroundWindow() || !IsWindowVisible(hwnd)) return;
+                    _attentionByWindow[hwnd] = unchecked(++_lastAttentionToken);
+                }
+                else if (!_attentionByWindow.Remove(hwnd))
+                {
+                    return;
+                }
+            }
+            _wakeEvent.Set();
+        }
+
+        public void AcknowledgeAttention(object value)
+        {
+            IList values = value as IList;
+            if (values == null || values.Count == 0) return;
+
+            var tokens = new HashSet<uint>();
+            foreach (object item in values)
+            {
+                uint token;
+                if (uint.TryParse(Convert.ToString(item, CultureInfo.InvariantCulture), out token)) tokens.Add(token);
+            }
+            lock (_attentionLock)
+            {
+                var acknowledged = new List<IntPtr>();
+                foreach (var entry in _attentionByWindow)
+                {
+                    if (tokens.Contains(entry.Value)) acknowledged.Add(entry.Key);
+                }
+                foreach (IntPtr hwnd in acknowledged) _attentionByWindow.Remove(hwnd);
+                if (acknowledged.Count > 0) _wakeEvent.Set();
+            }
+        }
+
+        private void ApplyAttention(List<Dictionary<string, object>> running)
+        {
+            lock (_attentionLock)
+            {
+                if (_attentionByWindow.Count == 0) return;
+
+                var unused = new HashSet<IntPtr>(_attentionByWindow.Keys);
+                foreach (var window in running)
+                {
+                    IntPtr hwnd = new IntPtr(long.Parse((string)window["hwnd"], CultureInfo.InvariantCulture));
+                    uint token;
+                    if (!(bool)window["isActive"] && _attentionByWindow.TryGetValue(hwnd, out token))
+                    {
+                        window["attentionToken"] = token;
+                        unused.Remove(hwnd);
                     }
                 }
-                else
-                {
-                    // 0% CPU wait while Dock tracking is disabled
-                    int idx = WaitHandle.WaitAny(waitHandles);
-                    if (idx == 0)
-                    {
-                        break;
-                    }
-                }
+                foreach (IntPtr hwnd in unused) _attentionByWindow.Remove(hwnd);
             }
         }
 
@@ -480,6 +691,7 @@ namespace LiquidBridge
         {
             List<Dictionary<string, object>> pinned = ScanPinnedShortcuts();
             List<Dictionary<string, object>> running = ScanRunningWindows();
+            ApplyAttention(running);
 
             StringBuilder sig = new StringBuilder(1024);
             sig.Append("P:");
@@ -495,12 +707,15 @@ namespace LiquidBridge
             for (int i = 0; i < running.Count; i++)
             {
                 Dictionary<string, object> win = running[i];
+                object attention;
+                win.TryGetValue("attentionToken", out attention);
                 sig.Append(win["hwnd"]).Append('|')
                    .Append(win["pid"]).Append('|')
                    .Append(win["processName"]).Append('|')
                    .Append(win["title"]).Append('|')
                    .Append(win["isActive"]).Append('|')
-                   .Append(win["isMinimized"]).Append(';');
+                   .Append(win["isMinimized"]).Append('|')
+                   .Append(attention).Append(';');
             }
             signature = sig.ToString();
 

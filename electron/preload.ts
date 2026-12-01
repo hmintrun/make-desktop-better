@@ -4,6 +4,7 @@ import type {
   AudioSpectrumState,
   CityResult,
   DisplayInfo,
+  DockActionPayload,
   DockAppsSnapshot,
   DockPinnedItem,
   InitialStatePayload,
@@ -165,7 +166,7 @@ const liquidAPI: LiquidAPI = {
 
   dockAction(
     action: 'activate' | 'focus' | 'launch' | 'close' | 'openStart',
-    payload?: { hwnd?: string; exePath?: string; args?: string }
+    payload?: DockActionPayload
   ): void {
     ipcRenderer.send('dock:action', action, payload);
   },

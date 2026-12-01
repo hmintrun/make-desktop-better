@@ -93,6 +93,7 @@ export interface DockRunningWindow {
   title: string;
   isActive: boolean;
   isMinimized: boolean;
+  attentionToken?: number;
   iconDataUrl?: string | null;
 }
 
@@ -101,11 +102,19 @@ export interface DockAppsSnapshot {
   running: DockRunningWindow[];
 }
 
+export interface DockActionPayload {
+  hwnd?: string;
+  exePath?: string;
+  args?: string;
+  acknowledgeAttention?: number[];
+}
+
 export interface DockConfig {
   enabled: boolean;
   mode: DockMode;
   iconStyle: DockIconStyle;
   magnification: boolean;
+  attentionBounce?: boolean;
   showRunningApps: boolean;
   showSceneSwitcher: boolean;
   groupWindows?: boolean;
@@ -338,7 +347,7 @@ export interface LiquidAPI {
   applyScene(scene: Exclude<SceneId, 'custom'>): Promise<AppConfig>;
   dockAction(
     action: 'activate' | 'focus' | 'launch' | 'close' | 'openStart',
-    payload?: { hwnd?: string; exePath?: string; args?: string }
+    payload?: DockActionPayload
   ): void;
   pickDockApp(): Promise<DockPinnedItem | null>;
   requestDockApps(): void;
@@ -755,6 +764,7 @@ export function createDefaultConfig(): AppConfig {
       mode: 'smart',
       iconStyle: 'squircle-color',
       magnification: true,
+      attentionBounce: true,
       showRunningApps: true,
       showSceneSwitcher: false,
       groupWindows: true,
@@ -998,6 +1008,8 @@ function sanitizeDock(raw: unknown, fallback: DockConfig): DockConfig {
     iconStyle: isValidDockIconStyle(obj.iconStyle) ? obj.iconStyle : fallback.iconStyle,
     magnification:
       typeof obj.magnification === 'boolean' ? obj.magnification : fallback.magnification,
+    attentionBounce:
+      typeof obj.attentionBounce === 'boolean' ? obj.attentionBounce : fallback.attentionBounce !== false,
     showRunningApps:
       typeof obj.showRunningApps === 'boolean' ? obj.showRunningApps : fallback.showRunningApps,
     showSceneSwitcher:
