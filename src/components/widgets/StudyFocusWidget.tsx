@@ -2,6 +2,7 @@ import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import { Check, Flame, Pause, Play, Plus, RotateCcw, Star, Trash2 } from 'lucide-react';
 import type {
+  PerformanceMode,
   PomodoroDurations,
   PomodoroPhase,
   PomodoroState,
@@ -20,6 +21,8 @@ export interface StudyFocusWidgetProps {
   durations: PomodoroDurations;
   todos: TodoItem[];
   theme: ResolvedTheme;
+  frozen?: boolean;
+  ecoMode?: PerformanceMode;
   onUpdatePomodoro: (next: PomodoroState) => void;
   onUpdateTodos: (next: TodoItem[]) => void;
   onInputFocusChange?: (focused: boolean) => void;
@@ -206,6 +209,8 @@ export const StudyFocusWidget = React.memo(function StudyFocusWidget({
   durations,
   todos,
   theme,
+  frozen = false,
+  ecoMode = 'balanced',
   onUpdatePomodoro,
   onUpdateTodos,
   onInputFocusChange,
@@ -350,7 +355,7 @@ export const StudyFocusWidget = React.memo(function StudyFocusWidget({
             remainingSec={pomodoro.remainingSec}
             totalSec={pomodoro.totalSec}
             phase={pomodoro.phase}
-            running={pomodoro.running}
+            running={pomodoro.running && !frozen && ecoMode !== 'ultraLight'}
             isLight={isLight}
           />
           <div className="min-w-0">

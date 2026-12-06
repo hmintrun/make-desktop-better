@@ -13,6 +13,7 @@ export interface HeroClockWidgetProps {
   heroClock: HeroClockConfig;
   theme: ResolvedTheme;
   locked?: boolean;
+  frozen?: boolean;
   onUpdateHeroClock: (patch: Partial<HeroClockConfig>) => void;
   onInputFocusChange?: (focused: boolean) => void;
 }
@@ -132,6 +133,7 @@ export const HeroClockWidget = React.memo(function HeroClockWidget({
   heroClock,
   theme,
   locked = false,
+  frozen = false,
   onUpdateHeroClock,
   onInputFocusChange,
 }: HeroClockWidgetProps) {
@@ -162,24 +164,29 @@ export const HeroClockWidget = React.memo(function HeroClockWidget({
     };
   }, [onInputFocusChange]);
 
-  // Tick every second when seconds are shown, otherwise only update state on minute boundary
+  // Pause clock timers when frozen; align to minute boundaries when seconds are hidden
   useEffect(() => {
-    const id = window.setInterval(() => {
-      const next = new Date();
-      setNow((prev) => {
-        if (heroClock.showSeconds) return next;
-        if (
-          prev.getMinutes() !== next.getMinutes() ||
-          prev.getHours() !== next.getHours() ||
-          prev.getDate() !== next.getDate()
-        ) {
-          return next;
-        }
-        return prev;
-      });
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [heroClock.showSeconds]);
+    if (frozen) return;
+    setNow(new Date());
+
+    if (heroClock.showSeconds) {
+      const id = window.setInterval(() => {
+        setNow(new Date());
+      }, 1000);
+      return () => window.clearInterval(id);
+    }
+
+    let timer = 0;
+    const scheduleNextMinute = () => {
+      const current = new Date();
+      setNow(current);
+      const msUntilNextMin = Math.max(250, 60_000 - (current.getTime() % 60_000) + 20);
+      timer = window.setTimeout(scheduleNextMinute, msUntilNextMin);
+    };
+    const msUntilFirst = Math.max(250, 60_000 - (Date.now() % 60_000) + 20);
+    timer = window.setTimeout(scheduleNextMinute, msUntilFirst);
+    return () => window.clearTimeout(timer);
+  }, [heroClock.showSeconds, frozen]);
 
   const hours = String(now.getHours()).padStart(2, '0');
   const minutes = String(now.getMinutes()).padStart(2, '0');
@@ -248,8 +255,8 @@ export const HeroClockWidget = React.memo(function HeroClockWidget({
 
   const heroTextColor = isLight ? '#0F172A' : '#F8FAFC';
   const heroTextShadow = isLight
-    ? '0 2px 20px rgba(255, 255, 255, 0.78), 0 1px 4px rgba(255, 255, 255, 0.62)'
-    : '0 6px 28px rgba(0, 0, 0, 0.44), 0 1px 6px rgba(0, 0, 0, 0.36)';
+    ? '0 1px 2px rgba(255, 255, 255, 0.78), 0 4px 18px rgba(255, 255, 255, 0.62), 0 0 1px rgba(15, 23, 42, 0.16)'
+    : '0 1px 3px rgba(0, 0, 0, 0.62), 0 6px 26px rgba(0, 0, 0, 0.48), 0 12px 40px rgba(0, 0, 0, 0.24)';
 
   const glassPillStyle: React.CSSProperties = isLight
     ? {

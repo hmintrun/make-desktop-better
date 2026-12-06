@@ -18,6 +18,7 @@ export interface TelemetryWidgetProps {
   history: TelemetryState[];
   processes: ProcessInfo[];
   theme: ResolvedTheme;
+  frozen?: boolean;
   onRequestProcesses: () => void;
 }
 
@@ -25,7 +26,7 @@ type MetricKey = 'cpu' | 'ram' | 'gpu';
 
 /** Condenses verbose Intel/AMD CPU brand strings into a crisp hardware badge. */
 export function shortenCpuName(cpuName?: string | null): string {
-  if (!cpuName) return 'System Monitor';
+  if (!cpuName) return 'Giám sát hệ thống';
   let s = cpuName
     .replace(/\(R\)|\(TM\)|®|™/gi, '')
     .replace(/\b(1[0-9]th|2[0-9]th|[0-9]+th)\s+Gen\b/gi, '')
@@ -42,7 +43,7 @@ export function shortenCpuName(cpuName?: string | null): string {
   if (s.startsWith('Core Ultra')) {
     s = s.replace(/^Core\s+/, '');
   }
-  return s.length > 22 ? `${s.slice(0, 21).trim()}…` : s || 'System Monitor';
+  return s.length > 22 ? `${s.slice(0, 21).trim()}…` : s || 'Giám sát hệ thống';
 }
 
 interface MetricSpec {
@@ -141,7 +142,7 @@ function LiquidRingGauge({ spec, selected, theme, onSelect }: LiquidRingGaugePro
             {Math.round(pct)}%
           </span>
           <span
-            className={`text-[9px] font-semibold tracking-wider uppercase mt-0.5 ${
+            className={`text-[10px] font-semibold tracking-wider uppercase mt-0.5 ${
               isLight ? 'text-[#0F172A]/60' : 'text-slate-200/65'
             }`}
           >
@@ -201,6 +202,7 @@ export const TelemetryWidget = React.memo(function TelemetryWidget({
   history,
   processes,
   theme,
+  frozen = false,
   onRequestProcesses,
 }: TelemetryWidgetProps) {
   const [selectedMetric, setSelectedMetric] = useState<MetricKey>('cpu');
@@ -215,13 +217,13 @@ export const TelemetryWidget = React.memo(function TelemetryWidget({
     ? 'bg-white/48 hover:bg-white/70 border-white/75 text-[#0F172A]'
     : 'bg-white/10 hover:bg-white/18 border-white/18 text-white';
 
-  // Fetch processes immediately on open & refresh every 3s while open
+  // Fetch processes immediately on open & refresh every 3s while open (paused when frozen)
   useEffect(() => {
-    if (!showProcesses) return;
+    if (!showProcesses || frozen) return;
     onRequestProcesses();
     const id = window.setInterval(onRequestProcesses, 3000);
     return () => window.clearInterval(id);
-  }, [showProcesses, onRequestProcesses]);
+  }, [showProcesses, frozen, onRequestProcesses]);
 
   const cpuPct = telemetry?.cpuPercent ?? 0;
   const ramPct = telemetry?.ramPercent ?? 0;
@@ -317,7 +319,7 @@ export const TelemetryWidget = React.memo(function TelemetryWidget({
           ) : (
             <>
               <Activity className="w-3 h-3" />
-              <span>Processes</span>
+              <span>Tiến trình</span>
             </>
           )}
         </motion.button>
@@ -361,13 +363,13 @@ export const TelemetryWidget = React.memo(function TelemetryWidget({
                     {activeSpec.label} · 60 giây
                   </span>
                   <span
-                    className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-semibold tabular-nums ${
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold tabular-nums ${
                       isLight
                         ? 'bg-white/60 text-[#0F172A]/80'
                         : 'bg-white/10 text-slate-200/85'
                     }`}
                   >
-                    Min {sparkMin}% · Peak {sparkMax}%
+                    Thấp {sparkMin}% · Đỉnh {sparkMax}%
                   </span>
                 </div>
 

@@ -197,7 +197,7 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
                 {ethernetOnly ? 'Ethernet' : 'Wi-Fi'}
               </span>
               <span
-                className={`text-[9.5px] font-semibold tabular-nums px-1 py-[0.5px] rounded ${
+                className={`text-[10px] font-semibold tabular-nums px-1 py-[0.5px] rounded ${
                   networkConnected
                     ? isLight
                       ? 'bg-sky-500/16 text-sky-700'
@@ -258,7 +258,7 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
       >
         <div className="flex items-center justify-between gap-1.5 mb-1">
           <span className="text-[10.5px] font-semibold truncate">
-            {systemStatus.audioDeviceName || 'System Audio'}
+            {systemStatus.audioDeviceName || 'Âm thanh hệ thống'}
           </span>
           <div className="flex items-center gap-1 shrink-0">
             <span className={`text-[10.5px] font-semibold tabular-nums ${mutedTextClass}`}>
@@ -306,6 +306,7 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
           <div
             ref={volTrackRef}
             role="slider"
+            tabIndex={0}
             aria-label="Âm lượng"
             aria-valuemin={0}
             aria-valuemax={100}
@@ -332,7 +333,28 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
                 e.currentTarget.releasePointerCapture(e.pointerId);
               }
             }}
-            className="flex-1 h-5 flex items-center cursor-pointer touch-none"
+            onPointerCancel={(e) => {
+              setDragVolume(null);
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+            }}
+            onLostPointerCapture={() => {
+              setDragVolume(null);
+            }}
+            onKeyDown={(e) => {
+              const base = muted ? 0 : effectiveVol;
+              if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+                e.preventDefault();
+                const next = Math.round(clamp01(base + 0.05) * 100) / 100;
+                onSetVolume(next, next === 0);
+              } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+                e.preventDefault();
+                const next = Math.round(clamp01(base - 0.05) * 100) / 100;
+                onSetVolume(next, next === 0);
+              }
+            }}
+            className="flex-1 h-5 flex items-center cursor-pointer touch-none focus-visible:outline-2 focus-visible:outline-sky-500 rounded-full"
           >
             <div
               className={`relative w-full h-1.5 rounded-full overflow-hidden ${
@@ -385,6 +407,7 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
             <div
               ref={brightTrackRef}
               role="slider"
+              tabIndex={0}
               aria-label="Độ sáng màn hình"
               aria-valuemin={10}
               aria-valuemax={100}
@@ -406,13 +429,35 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
               onPointerUp={(e) => {
                 const frac = calcSliderFraction(brightTrackRef.current, e.clientX);
                 const pct = Math.round(10 + frac * 90);
-                setDragBrightness(pct);
+                setDragBrightness(null);
                 pushBrightness(pct, true);
                 if (e.currentTarget.hasPointerCapture(e.pointerId)) {
                   e.currentTarget.releasePointerCapture(e.pointerId);
                 }
               }}
-              className="flex-1 h-5 flex items-center cursor-pointer touch-none"
+              onPointerCancel={(e) => {
+                setDragBrightness(null);
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                }
+              }}
+              onLostPointerCapture={() => {
+                setDragBrightness(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  const next = Math.min(100, Math.max(10, effectiveBrightness + 5));
+                  setDragBrightness(next);
+                  pushBrightness(next, true);
+                } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  const next = Math.min(100, Math.max(10, effectiveBrightness - 5));
+                  setDragBrightness(next);
+                  pushBrightness(next, true);
+                }
+              }}
+              className="flex-1 h-5 flex items-center cursor-pointer touch-none focus-visible:outline-2 focus-visible:outline-amber-500 rounded-full"
             >
               <div
                 className={`relative w-full h-1.5 rounded-full overflow-hidden ${
@@ -447,7 +492,7 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
           className={`flex flex-col items-center justify-center h-[40px] px-1 rounded-[12px] border transition-all duration-150 cursor-pointer active:scale-95 ${actionBtnClass}`}
         >
           <span className="text-[10px] font-semibold leading-tight">Cài đặt</span>
-          <span className={`text-[9px] font-medium leading-tight mt-0.5 ${mutedTextClass}`}>
+          <span className={`text-[10px] font-medium leading-tight mt-0.5 ${mutedTextClass}`}>
             Win+I
           </span>
         </button>
@@ -461,7 +506,7 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
           className={`flex flex-col items-center justify-center h-[40px] px-1 rounded-[12px] border transition-all duration-150 cursor-pointer active:scale-95 ${actionBtnClass}`}
         >
           <span className="text-[10px] font-semibold leading-tight">Cài đặt nhanh</span>
-          <span className={`text-[9px] font-medium leading-tight mt-0.5 ${mutedTextClass}`}>
+          <span className={`text-[10px] font-medium leading-tight mt-0.5 ${mutedTextClass}`}>
             Win+A
           </span>
         </button>
@@ -475,7 +520,7 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
           className={`flex flex-col items-center justify-center h-[40px] px-1 rounded-[12px] border transition-all duration-150 cursor-pointer active:scale-95 ${actionBtnClass}`}
         >
           <span className="text-[10px] font-semibold leading-tight">Thông báo</span>
-          <span className={`text-[9px] font-medium leading-tight mt-0.5 ${mutedTextClass}`}>
+          <span className={`text-[10px] font-medium leading-tight mt-0.5 ${mutedTextClass}`}>
             Win+N
           </span>
         </button>
@@ -490,7 +535,7 @@ export const SystemTrayPopover = React.memo(function SystemTrayPopover({
           className={`flex flex-col items-center justify-center h-[40px] px-1 rounded-[12px] border transition-all duration-150 cursor-pointer active:scale-95 ${actionBtnClass}`}
         >
           <span className="text-[10px] font-semibold leading-tight">Khay hệ thống</span>
-          <span className={`text-[9px] font-medium leading-tight mt-0.5 ${mutedTextClass}`}>
+          <span className={`text-[10px] font-medium leading-tight mt-0.5 ${mutedTextClass}`}>
             Hiện 8s
           </span>
         </button>

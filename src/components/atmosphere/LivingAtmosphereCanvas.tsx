@@ -1,9 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import type {
   AtmosphereConfig,
-  MediaState,
   PomodoroPhase,
-  PomodoroState,
   ResolvedTheme,
   WeatherState,
   WorkspaceRuntimeState,
@@ -15,8 +13,9 @@ export interface LivingAtmosphereCanvasProps {
   atmosphere: AtmosphereConfig;
   runtime: WorkspaceRuntimeState;
   weather: WeatherState | null;
-  media: MediaState | null;
-  pomodoro: PomodoroState;
+  isPlaying: boolean;
+  pomodoroRunning: boolean;
+  pomodoroPhase: PomodoroPhase;
   ambientColor: string | null;
   theme: ResolvedTheme;
 }
@@ -218,41 +217,88 @@ function getAmbientDerivedPalette(ambientColor: string): [RgbColor, RgbColor, Rg
 }
 
 function resolveTargetAuroraPalette(
-  media: MediaState | null,
+  isPlaying: boolean,
   ambientColor: string | null,
-  pomodoro: PomodoroState,
+  pomodoroRunning: boolean,
+  pomodoroPhase: PomodoroPhase,
 ): [RgbColor, RgbColor, RgbColor, RgbColor] {
-  if (media?.status === 'Playing' && ambientColor) {
+  if (isPlaying && ambientColor) {
     return getAmbientDerivedPalette(ambientColor);
   }
-  if (pomodoro.running) {
-    return getPomodoroPalette(pomodoro.phase);
+  if (pomodoroRunning) {
+    return getPomodoroPalette(pomodoroPhase);
   }
   return getTimeOfDayPalette(new Date().getHours());
+}
+
+interface ParticleSpriteSet {
+  theme: ResolvedTheme;
+  warmFirefly: HTMLCanvasElement | null;
+  coolFirefly: HTMLCanvasElement | null;
+  dust: HTMLCanvasElement | null;
+}
+
+function createGlowSprite(rgbStr: string, withWhiteCore: boolean): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  const size = 32;
+  const half = size / 2;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  const grad = ctx.createRadialGradient(half, half, 0, half, half, half);
+  grad.addColorStop(0, `rgba(${rgbStr}, 0.72)`);
+  grad.addColorStop(0.45, `rgba(${rgbStr}, 0.22)`);
+  grad.addColorStop(1, `rgba(${rgbStr}, 0)`);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  if (withWhiteCore) {
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+    ctx.beginPath();
+    ctx.arc(half, half, half * 0.14, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  return canvas;
+}
+
+function buildSpriteSet(theme: ResolvedTheme): ParticleSpriteSet {
+  const isLight = theme === 'light';
+  return {
+    theme,
+    warmFirefly: createGlowSprite(isLight ? '217, 155, 42' : '253, 230, 138', true),
+    coolFirefly: createGlowSprite(isLight ? '99, 140, 212' : '224, 242, 254', true),
+    dust: createGlowSprite(isLight ? '255, 251, 235' : '254, 243, 199', false),
+  };
 }
 
 /**
  * Full-bleed Intel iGPU-optimized Living Atmosphere canvas behind desktop widgets.
  * Renders 3 toggleable ambient layers (edge aurora, live weather particles, glass cursor caustic ripples)
- * at 0.75 internal DPR with adaptive FPS throttling and zero GPU cost when frozen or ultraLight.
+ * at 0.75 internal DPR with pre-rendered particle sprites, timeout+rAF pacing, and zero GPU cost when frozen/ultraLight.
  */
 export const LivingAtmosphereCanvas = React.memo(function LivingAtmosphereCanvas({
   atmosphere,
   runtime,
   weather,
-  media,
-  pomodoro,
+  isPlaying,
+  pomodoroRunning,
+  pomodoroPhase,
   ambientColor,
   theme,
 }: LivingAtmosphereCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const spritesRef = useRef<ParticleSpriteSet | null>(null);
 
   const liveRef = useRef({
     atmosphere,
     runtime,
     weather,
-    media,
-    pomodoro,
+    isPlaying,
+    pomodoroRunning,
+    pomodoroPhase,
     ambientColor,
     theme,
   });
@@ -260,11 +306,16 @@ export const LivingAtmosphereCanvas = React.memo(function LivingAtmosphereCanvas
     atmosphere,
     runtime,
     weather,
-    media,
-    pomodoro,
+    isPlaying,
+    pomodoroRunning,
+    pomodoroPhase,
     ambientColor,
     theme,
   };
+
+  if (!spritesRef.current || spritesRef.current.theme !== theme) {
+    spritesRef.current = buildSpriteSet(theme);
+  }
 
   // Persistent particle & aurora pools (zero GC pressure per frame)
   const blobsRef = useRef<AuroraBlobState[] | null>(null);
@@ -489,10 +540,25 @@ export const LivingAtmosphereCanvas = React.memo(function LivingAtmosphereCanvas
     window.addEventListener('resize', syncSize, { passive: true });
 
     let rafId = 0;
+    let timerId = 0;
     let disposed = false;
     let lastDrawMs = 0;
     let rainRippleCursor = 0;
     const frameIntervalMs = 1000 / targetFps;
+
+    const scheduleNext = (delayMs: number) => {
+      if (disposed) return;
+      if (delayMs > 4) {
+        timerId = window.setTimeout(() => {
+          timerId = 0;
+          if (!disposed) {
+            rafId = window.requestAnimationFrame(drawFrame);
+          }
+        }, delayMs);
+      } else {
+        rafId = window.requestAnimationFrame(drawFrame);
+      }
+    };
 
     const spawnRainRipple = (x: number, y: number) => {
       const pool = rainRipplesRef.current;
@@ -510,10 +576,11 @@ export const LivingAtmosphereCanvas = React.memo(function LivingAtmosphereCanvas
     };
 
     const drawFrame = (nowMs: number) => {
+      rafId = 0;
       if (disposed) return;
-      rafId = window.requestAnimationFrame(drawFrame);
 
-      if (lastDrawMs !== 0 && nowMs - lastDrawMs < frameIntervalMs * 0.92) {
+      if (lastDrawMs !== 0 && nowMs - lastDrawMs < frameIntervalMs * 0.85) {
+        scheduleNext(Math.max(0, frameIntervalMs - (nowMs - lastDrawMs)));
         return;
       }
 
@@ -525,6 +592,7 @@ export const LivingAtmosphereCanvas = React.memo(function LivingAtmosphereCanvas
       const state = liveRef.current;
       const intensity = clamp(state.atmosphere.intensity, 0.25, 1.0);
       const isLight = state.theme === 'light';
+      const sprites = spritesRef.current;
 
       ctx.setTransform(INTERNAL_DPR, 0, 0, INTERNAL_DPR, 0, 0);
       ctx.clearRect(0, 0, cssW, cssH);
@@ -532,9 +600,10 @@ export const LivingAtmosphereCanvas = React.memo(function LivingAtmosphereCanvas
       // LAYER 1: Ambient Edge Aurora Blobs
       if (state.atmosphere.ambientAurora && blobsRef.current) {
         const targetPalette = resolveTargetAuroraPalette(
-          state.media,
+          state.isPlaying,
           state.ambientColor,
-          state.pomodoro,
+          state.pomodoroRunning,
+          state.pomodoroPhase,
         );
         const colorLerp = 1 - Math.exp(-2.1 * dt);
         const baseAlpha = (isLight ? 0.155 : 0.245) * intensity;
@@ -667,30 +736,14 @@ export const LivingAtmosphereCanvas = React.memo(function LivingAtmosphereCanvas
             const px = f.x * cssW;
             const py = f.y * cssH;
             const haloR = f.r * 5.2;
+            const sprite = f.warm ? sprites?.warmFirefly : sprites?.coolFirefly;
 
-            const rgbStr = f.warm
-              ? isLight
-                ? '217, 155, 42'
-                : '253, 230, 138'
-              : isLight
-                ? '99, 140, 212'
-                : '224, 242, 254';
-
-            const grad = ctx.createRadialGradient(px, py, 0, px, py, haloR);
-            grad.addColorStop(0, `rgba(${rgbStr}, ${(alpha * 0.72).toFixed(3)})`);
-            grad.addColorStop(0.45, `rgba(${rgbStr}, ${(alpha * 0.22).toFixed(3)})`);
-            grad.addColorStop(1, `rgba(${rgbStr}, 0)`);
-
-            ctx.fillStyle = grad;
-            ctx.beginPath();
-            ctx.arc(px, py, haloR, 0, Math.PI * 2);
-            ctx.fill();
-
-            ctx.fillStyle = `rgba(255, 255, 255, ${(alpha * 0.92).toFixed(3)})`;
-            ctx.beginPath();
-            ctx.arc(px, py, f.r * 0.62, 0, Math.PI * 2);
-            ctx.fill();
+            if (sprite) {
+              ctx.globalAlpha = alpha;
+              ctx.drawImage(sprite, px - haloR, py - haloR, haloR * 2, haloR * 2);
+            }
           }
+          ctx.globalAlpha = 1;
         } else {
           // Day: Soft sunbeam wash in top-right + floating sunlit dust motes
           const beamAlpha = (wInfo.cloudy ? 0.055 : 0.11) * intensity * (isLight ? 1.0 : 0.85);
@@ -735,7 +788,7 @@ export const LivingAtmosphereCanvas = React.memo(function LivingAtmosphereCanvas
             8,
             Math.min(MAX_DUST, Math.round(MAX_DUST * wInfo.density * (0.55 + 0.45 * intensity))),
           );
-          const dustRgb = isLight ? '255, 251, 235' : '254, 243, 199';
+          const dustSprite = sprites?.dust ?? null;
 
           for (let i = 0; i < activeCount; i += 1) {
             const d = pool[i];
@@ -753,15 +806,12 @@ export const LivingAtmosphereCanvas = React.memo(function LivingAtmosphereCanvas
             const py = d.y * cssH;
             const halo = d.r * 3.4;
 
-            const g = ctx.createRadialGradient(px, py, 0, px, py, halo);
-            g.addColorStop(0, `rgba(${dustRgb}, ${alpha.toFixed(3)})`);
-            g.addColorStop(0.5, `rgba(${dustRgb}, ${(alpha * 0.35).toFixed(3)})`);
-            g.addColorStop(1, `rgba(${dustRgb}, 0)`);
-            ctx.fillStyle = g;
-            ctx.beginPath();
-            ctx.arc(px, py, halo, 0, Math.PI * 2);
-            ctx.fill();
+            if (dustSprite) {
+              ctx.globalAlpha = alpha / 0.72;
+              ctx.drawImage(dustSprite, px - halo, py - halo, halo * 2, halo * 2);
+            }
           }
+          ctx.globalAlpha = 1;
         }
       }
 
@@ -807,12 +857,16 @@ export const LivingAtmosphereCanvas = React.memo(function LivingAtmosphereCanvas
           }
         }
       }
+
+      const renderMs = performance.now() - nowMs;
+      scheduleNext(Math.max(0, frameIntervalMs - Math.max(0, renderMs) - 2));
     };
 
     rafId = window.requestAnimationFrame(drawFrame);
 
     return () => {
       disposed = true;
+      if (timerId) window.clearTimeout(timerId);
       if (rafId) window.cancelAnimationFrame(rafId);
       ro?.disconnect();
       window.removeEventListener('resize', syncSize);

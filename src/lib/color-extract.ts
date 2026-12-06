@@ -50,6 +50,23 @@ function toHex(value: number): string {
     .padStart(2, '0');
 }
 
+let sharedColorCanvas: HTMLCanvasElement | null = null;
+let sharedColorCtx: CanvasRenderingContext2D | null = null;
+
+function getSharedColorCanvas(size: number): CanvasRenderingContext2D | null {
+  if (typeof document === 'undefined') return null;
+  if (!sharedColorCanvas) {
+    sharedColorCanvas = document.createElement('canvas');
+    sharedColorCanvas.width = size;
+    sharedColorCanvas.height = size;
+    sharedColorCtx = sharedColorCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  if (!sharedColorCtx) return null;
+  if (sharedColorCanvas.width !== size) sharedColorCanvas.width = size;
+  if (sharedColorCanvas.height !== size) sharedColorCanvas.height = size;
+  return sharedColorCtx;
+}
+
 /**
  * Extracts a vivid dominant ambient color from an album-art data URL or image source.
  */
@@ -67,15 +84,13 @@ export async function extractDominantColor(
     img.onload = () => {
       try {
         const size = 24;
-        const canvas = document.createElement('canvas');
-        canvas.width = size;
-        canvas.height = size;
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        const ctx = getSharedColorCanvas(size);
         if (!ctx) {
           resolve(FALLBACK_COLOR);
           return;
         }
 
+        ctx.clearRect(0, 0, size, size);
         ctx.drawImage(img, 0, 0, size, size);
         const { data } = ctx.getImageData(0, 0, size, size);
 

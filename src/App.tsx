@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
-import { DesktopView } from './views/DesktopView';
-import { DockView } from './views/DockView';
-import { IslandView } from './views/IslandView';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
+
+const DesktopView = lazy(() => import('./views/DesktopView'));
+const DockView = lazy(() => import('./views/DockView'));
+const IslandView = lazy(() => import('./views/IslandView'));
 
 type AppRoute = 'desktop' | 'island' | 'dock' | 'preview';
 
@@ -46,28 +47,42 @@ export function App() {
   }, []);
 
   if (route === 'island') {
-    return <IslandView />;
+    return (
+      <Suspense fallback={null}>
+        <IslandView />
+      </Suspense>
+    );
   }
 
   if (route === 'dock') {
-    return <DockView />;
+    return (
+      <Suspense fallback={null}>
+        <DockView />
+      </Suspense>
+    );
   }
 
   if (route === 'preview') {
     return (
-      <div className="relative w-full h-full overflow-hidden">
-        <DesktopView previewMode />
-        <div
-          className="fixed inset-x-0 bottom-0 z-40 pointer-events-none flex items-end justify-center"
-          style={{ height: 112 }}
-        >
-          <DockView previewMode />
+      <Suspense fallback={null}>
+        <div className="relative w-full h-full overflow-hidden">
+          <DesktopView previewMode />
+          <div
+            className="fixed inset-x-0 bottom-0 z-40 pointer-events-none flex items-end justify-center"
+            style={{ height: 112 }}
+          >
+            <DockView previewMode />
+          </div>
         </div>
-      </div>
+      </Suspense>
     );
   }
 
-  return <DesktopView />;
+  return (
+    <Suspense fallback={null}>
+      <DesktopView />
+    </Suspense>
+  );
 }
 
 export default App;

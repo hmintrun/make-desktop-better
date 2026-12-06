@@ -62,6 +62,7 @@ export interface LiquidGlassDockProps {
   runtime: WorkspaceRuntimeState;
   theme: ResolvedTheme;
   wallpaperUrl?: string | null;
+  blurredUrlBase?: string | null;
   wallpaperStyle?: WallpaperInfo['style'];
   dockPosition?: { x: number; y: number };
   monitorSize?: { width: number; height: number };
@@ -86,6 +87,7 @@ export interface LiquidGlassDockProps {
   onSetVolume?: (level?: number, mute?: boolean) => void;
   onSystemControl?: (action: SystemControlAction, value?: number) => void;
   onPopoverOpenChange?: (open: boolean) => void;
+  onOverlayLayoutChange?: () => void;
   onHoverInteractive: (active: boolean) => void;
   onLocalPeekChange?: (peeked: boolean) => void;
 }
@@ -690,6 +692,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
   runtime,
   theme,
   wallpaperUrl = null,
+  blurredUrlBase = null,
   wallpaperStyle = 'fill',
   dockPosition = { x: 400, y: 980 },
   monitorSize = { width: 1920, height: 1080 },
@@ -706,6 +709,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
   onSetVolume,
   onSystemControl,
   onPopoverOpenChange,
+  onOverlayLayoutChange,
   onHoverInteractive,
   onLocalPeekChange,
 }: LiquidGlassDockProps) {
@@ -719,7 +723,9 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
   const appsStripRef = useRef<HTMLDivElement | null>(null);
   const appsDividerRef = useRef<HTMLSpanElement | null>(null);
   const slotRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const slotCenterCacheRef = useRef<Map<string, number>>(new Map());
   const magTargetRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const contextMenuElRef = useRef<HTMLDivElement | null>(null);
   const magnifiedTargets = useRef(new Set<HTMLButtonElement>());
   const rafRef = useRef<number | null>(null);
   const pointerClientXRef = useRef<number | null>(null);
@@ -743,6 +749,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
   const [hoveredItemId, setHoveredItemId] = useState<string | null>(null);
   const [tooltip, setTooltip] = useState<TooltipState | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [contextMenuHalfWidth, setContextMenuHalfWidth] = useState<number>(260);
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [trayOverflowOpen, setTrayOverflowOpen] = useState(false);
   const [windowSwitcher, setWindowSwitcher] = useState<WindowSwitcherState | null>(null);
@@ -903,6 +910,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
     if (!viewport || !utilities) return;
 
     const measure = () => {
+      slotCenterCacheRef.current.clear();
       const next = { viewport: viewport.clientWidth, utilities: utilities.offsetWidth };
       setLayoutWidths((prev) =>
         prev.viewport === next.viewport && prev.utilities === next.utilities ? prev : next,
@@ -957,6 +965,37 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
   const hasWindowSwitcher = Boolean(activeSwitcherEntry);
   const hasContextMenu = Boolean(contextMenu);
   const isDragging = Boolean(dragState);
+
+  useLayoutEffect(() => {
+    slotCenterCacheRef.current.clear();
+  }, [totalAppSlots, appIconSize, hasAppsDivider, isDragging, layoutWidths]);
+
+  useLayoutEffect(() => {
+    if (!contextMenu) {
+      setContextMenuHalfWidth(260);
+      return;
+    }
+    const el = contextMenuElRef.current;
+    if (el) {
+      const w = el.offsetWidth || el.getBoundingClientRect().width;
+      if (w > 0) {
+        setContextMenuHalfWidth(Math.max(260, Math.ceil(w / 2) + 8));
+      }
+    }
+  }, [contextMenu]);
+
+  useLayoutEffect(() => {
+    onOverlayLayoutChange?.();
+  }, [
+    onOverlayLayoutChange,
+    popoverOpen,
+    trayOverflowOpen,
+    hasContextMenu,
+    contextMenu?.entry.id,
+    windowSwitcher?.entryId,
+    activeSwitcherEntry?.runningWindows.length,
+    visibilityState,
+  ]);
   useEffect(() => {
     contextOpenRef.current = hasContextMenu;
     popoverOpenRef.current = popoverOpen;
@@ -1129,6 +1168,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
 
   const resetMagnification = useCallback(() => {
     pointerClientXRef.current = null;
+    slotCenterCacheRef.current.clear();
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
@@ -1155,12 +1195,17 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
     const radius = 92;
     const next = new Set<HTMLButtonElement>();
     const targets: { element: HTMLButtonElement; delta: number }[] = [];
-    // Read slot positions first, then write transforms only for the nearby icons.
+    // Populate cached slot X-centers lazily on first frame so subsequent pointermoves perform zero layout reads.
     for (const [id, slotEl] of slotRefs.current) {
       const targetEl = magTargetRefs.current.get(id);
       if (!targetEl) continue;
-      const rect = slotEl.getBoundingClientRect();
-      const delta = rect.left + rect.width / 2 - px;
+      let centerX = slotCenterCacheRef.current.get(id);
+      if (centerX === undefined) {
+        const rect = slotEl.getBoundingClientRect();
+        centerX = rect.left + rect.width / 2;
+        slotCenterCacheRef.current.set(id, centerX);
+      }
+      const delta = centerX - px;
       if (Math.abs(delta) < radius) targets.push({ element: targetEl, delta });
     }
 
@@ -1191,6 +1236,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
 
   const handleDockPointerEnter = useCallback(() => {
     dockHoveredRef.current = true;
+    slotCenterCacheRef.current.clear();
     syncInteractive();
   }, [syncInteractive]);
 
@@ -1922,6 +1968,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
     <div
       ref={containerRef}
       data-theme={theme}
+      data-preview={previewMode ? 'true' : undefined}
       className={`relative w-full h-full flex items-end justify-center select-none pointer-events-none ${
         isLight ? 'liquid-theme-light' : 'liquid-theme-dark'
       }`}
@@ -1958,7 +2005,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
         )}
       </AnimatePresence>
 
-      <AnimatePresence>
+      <AnimatePresence onExitComplete={onOverlayLayoutChange}>
         {windowSwitcher && activeSwitcherEntry && !contextMenu && !popoverOpen && !isTucked && (
           <div
             key={`switcher-${activeSwitcherEntry.id}`}
@@ -2007,17 +2054,18 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
         )}
       </AnimatePresence>
 
-      <AnimatePresence>
+      <AnimatePresence onExitComplete={onOverlayLayoutChange}>
         {contextMenu && !isTucked && (
           <div
             key={contextMenu.entry.id}
             className="pointer-events-none absolute bottom-[72px] z-40"
             style={{
-              left: `clamp(min(176px, 50%), ${Math.round(contextMenu.centerX)}px, max(50%, calc(100% - 176px)))`,
+              left: `clamp(min(${contextMenuHalfWidth}px, 50%), ${Math.round(contextMenu.centerX)}px, max(50%, calc(100% - ${contextMenuHalfWidth}px)))`,
               transform: 'translateX(-50%)',
             }}
           >
             <motion.div
+              ref={contextMenuElRef}
               data-dock-context-menu="true"
               initial={{ opacity: 0, y: 6, scale: 0.95 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -2124,7 +2172,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
       </AnimatePresence>
 
       <div className="liquid-dock-frame">
-        <AnimatePresence>
+        <AnimatePresence onExitComplete={onOverlayLayoutChange}>
           {popoverOpen && !isTucked && (
             <div
               key="dock-system-tray-popover"
@@ -2190,6 +2238,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
             <LiquidGlassSurface
               theme={theme}
               wallpaperUrl={wallpaperUrl}
+              blurredUrlBase={blurredUrlBase}
               wallpaperStyle={wallpaperStyle}
               position={dockPosition}
               monitorSize={monitorSize}

@@ -11,11 +11,12 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import type { AudioSpectrumState, MediaState, ResolvedTheme } from '../../lib/types';
+import type { AudioSpectrumState, MediaState, PerformanceMode, ResolvedTheme } from '../../lib/types';
 import { formatTimeMmSs, interpolateMediaPosition } from '../../lib/formatters';
 
 export type AudioInput =
   | AudioSpectrumState
+  | Pick<AudioSpectrumState, 'volume' | 'muted' | 'mode'>
   | Pick<AudioSpectrumState, 'volume' | 'muted'>
   | null
   | undefined;
@@ -26,6 +27,8 @@ export interface SpotifyWidgetProps {
   subscribeAudio?: (cb: (data: AudioSpectrumState) => void) => () => void;
   theme: ResolvedTheme;
   ambientColor: string | null;
+  frozen?: boolean;
+  ecoMode?: PerformanceMode;
   onMediaAction: (action: 'playPause' | 'next' | 'prev' | 'seek', positionSec?: number) => void;
   onSetVolume: (level?: number, mute?: boolean) => void;
   onOpenSpotify: () => void;
@@ -150,6 +153,7 @@ export interface AlbumArtworkProps {
   thumbnailBase64: string | null;
   title: string;
   isPlaying: boolean;
+  animateSpin?: boolean;
   mode: 'card' | 'vinyl';
   onToggleMode: () => void;
   size?: number;
@@ -162,6 +166,7 @@ export function AlbumArtwork({
   thumbnailBase64,
   title,
   isPlaying,
+  animateSpin = isPlaying,
   mode,
   onToggleMode,
   size = 68,
@@ -236,7 +241,7 @@ export function AlbumArtwork({
         ) : (
           <div
             className="w-full h-full relative flex items-center justify-center animate-vinyl-spin"
-            style={{ animationPlayState: isPlaying ? 'running' : 'paused' }}
+            style={{ animationPlayState: animateSpin ? 'running' : 'paused' }}
           >
             {/* Vinyl grooves */}
             <div
@@ -305,6 +310,7 @@ export interface AudioSpectrumCanvasProps {
   bands?: number[] | null;
   subscribeAudio?: (cb: (data: AudioSpectrumState) => void) => () => void;
   isPlaying: boolean;
+  frozen?: boolean;
   accentColor: string | null;
   theme: ResolvedTheme;
   height?: number;
@@ -314,10 +320,11 @@ export interface AudioSpectrumCanvasProps {
 }
 
 /** Throttled (~15fps) HTML5 canvas 16-band audio spectrum visualizer using cached gradients and stopping timers when idle. */
-export function AudioSpectrumCanvas({
+export const AudioSpectrumCanvas = React.memo(function AudioSpectrumCanvas({
   bands,
   subscribeAudio,
   isPlaying,
+  frozen = false,
   accentColor,
   theme,
   height = 42,
@@ -329,6 +336,7 @@ export function AudioSpectrumCanvas({
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const bandsRef = useRef<number[]>(bands ?? []);
   const playingRef = useRef(isPlaying);
+  const frozenRef = useRef(frozen);
   const accentRef = useRef(parseAmbientRgb(accentColor));
   const themeRef = useRef(theme);
   const smoothedRef = useRef<Float32Array>(new Float32Array(barCount));
@@ -336,10 +344,12 @@ export function AudioSpectrumCanvas({
   const wakeRef = useRef<() => void>(() => {});
   const invalidateGradRef = useRef<() => void>(() => {});
 
-  if (bands) {
+  // Never clobber live 60Hz subscribed bands with a stale prop array on parent re-renders
+  if (!subscribeAudio && bands) {
     bandsRef.current = bands;
   }
   playingRef.current = isPlaying;
+  frozenRef.current = frozen;
   accentRef.current = parseAmbientRgb(accentColor);
   themeRef.current = theme;
 
@@ -348,8 +358,10 @@ export function AudioSpectrumCanvas({
   }, [accentColor, theme]);
 
   useEffect(() => {
-    wakeRef.current();
-  }, [isPlaying, bands, accentColor, theme]);
+    if (!frozen) {
+      wakeRef.current();
+    }
+  }, [isPlaying, frozen, subscribeAudio ? null : bands, accentColor, theme]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -442,7 +454,7 @@ export function AudioSpectrumCanvas({
       const smoothed = smoothedRef.current;
       const peaks = peaksRef.current;
       const srcBands = bandsRef.current;
-      const playing = playingRef.current;
+      const playing = playingRef.current && !frozenRef.current;
 
       if (ctx) {
         if (!cachedBarGrad) {
@@ -522,7 +534,7 @@ export function AudioSpectrumCanvas({
         }
       }
 
-      if (playing || maxEnergy >= 0.004) {
+      if (!frozenRef.current && (playing || maxEnergy >= 0.004)) {
         timerId = window.setTimeout(renderFrame, 66);
       } else {
         timerRunning = false;
@@ -530,7 +542,7 @@ export function AudioSpectrumCanvas({
     };
 
     const wake = () => {
-      if (disposed || timerRunning) return;
+      if (disposed || timerRunning || frozenRef.current) return;
       timerRunning = true;
       lastDrawTime = 0;
       timerId = window.setTimeout(renderFrame, 0);
@@ -557,6 +569,7 @@ export function AudioSpectrumCanvas({
 
     const unsubAudio = subscribeAudio?.((data) => {
       bandsRef.current = data.bands ?? [];
+      if (frozenRef.current) return;
       const hasEnergy =
         (data.peakL ?? 0) > 0.004 ||
         (data.peakR ?? 0) > 0.004 ||
@@ -579,7 +592,7 @@ export function AudioSpectrumCanvas({
       <canvas ref={canvasRef} className="block w-full h-full" />
     </div>
   );
-}
+});
 
 /** Spotify Liquid Glass desktop widget (~360x224px). */
 export const SpotifyWidget = React.memo(function SpotifyWidget({
@@ -588,6 +601,8 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
   subscribeAudio,
   theme,
   ambientColor,
+  frozen = false,
+  ecoMode = 'balanced',
   onMediaAction,
   onSetVolume,
   onOpenSpotify,
@@ -610,16 +625,17 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
       !(media.status === 'Stopped' && !media.title)
   );
   const isPlaying = media?.status === 'Playing';
+  const animationsAllowed = !frozen && ecoMode !== 'ultraLight';
 
-  // Lightweight 500ms progress timer while playing
+  // Lightweight 500ms progress timer while playing (paused when frozen)
   useEffect(() => {
     setNowMs(Date.now());
-    if (!isPlaying) return;
+    if (!isPlaying || frozen) return;
     const id = window.setInterval(() => {
       setNowMs(Date.now());
     }, 500);
     return () => window.clearInterval(id);
-  }, [isPlaying, media?.positionSec, media?.updatedAt, media?.title]);
+  }, [isPlaying, frozen, media?.positionSec, media?.updatedAt, media?.title]);
 
   const durationSec = Math.max(0, media?.durationSec ?? 0);
   const interpolatedSec = interpolateMediaPosition(media, nowMs);
@@ -672,6 +688,32 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
     }
   };
 
+  const handleSeekPointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    setDragFraction(null);
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  };
+
+  const handleSeekKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!durationSec) return;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const next = Math.min(durationSec, displayPosSec + durationSec * 0.05);
+      onMediaAction('seek', Number(next.toFixed(2)));
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      const next = Math.max(0, displayPosSec - durationSec * 0.05);
+      onMediaAction('seek', Number(next.toFixed(2)));
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      onMediaAction('seek', 0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      onMediaAction('seek', Number(durationSec.toFixed(2)));
+    }
+  };
+
   const handleVolumePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -688,6 +730,19 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
   const handleVolumePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  };
+
+  const handleVolumeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const base = isMuted ? 0 : volumeLevel;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const next = Math.min(1, Math.round((base + 0.05) * 100) / 100);
+      onSetVolume(next, next === 0);
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      const next = Math.max(0, Math.round((base - 0.05) * 100) / 100);
+      onSetVolume(next, next === 0);
     }
   };
 
@@ -742,6 +797,7 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
           thumbnailBase64={media?.thumbnailBase64 ?? null}
           title={media?.title ?? 'Spotify'}
           isPlaying={Boolean(isPlaying)}
+          animateSpin={animationsAllowed && Boolean(isPlaying)}
           mode={artMode}
           onToggleMode={() => setArtMode((m) => (m === 'card' ? 'vinyl' : 'card'))}
           size={66}
@@ -774,7 +830,7 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
 
           <MarqueeTitle
             text={media?.title || 'Không rõ bài hát'}
-            active={Boolean(isPlaying)}
+            active={animationsAllowed && Boolean(isPlaying)}
             className={`text-[14px] font-semibold tracking-tight leading-snug ${textPrimary}`}
           />
 
@@ -796,6 +852,7 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
           bands={audio && 'bands' in audio ? audio.bands : undefined}
           subscribeAudio={subscribeAudio}
           isPlaying={Boolean(isPlaying)}
+          frozen={!animationsAllowed}
           accentColor={ambientColor}
           theme={theme}
           height={40}
@@ -809,6 +866,7 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
         <div
           ref={seekTrackRef}
           role="slider"
+          tabIndex={0}
           aria-label="Tiến độ bài hát"
           aria-valuemin={0}
           aria-valuemax={Math.round(durationSec)}
@@ -816,8 +874,10 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
           onPointerDown={handleSeekPointerDown}
           onPointerMove={handleSeekPointerMove}
           onPointerUp={handleSeekPointerUp}
-          onPointerCancel={handleSeekPointerUp}
-          className="relative h-2.5 flex items-center cursor-pointer group touch-none"
+          onPointerCancel={handleSeekPointerCancel}
+          onLostPointerCapture={() => setDragFraction(null)}
+          onKeyDown={handleSeekKeyDown}
+          className="relative h-2.5 flex items-center cursor-pointer group touch-none focus-visible:outline-2 focus-visible:outline-sky-500 rounded-full"
         >
           <div className={`w-full h-1.5 rounded-full overflow-hidden ${trackBg}`}>
             <div
@@ -950,6 +1010,7 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
           <div
             ref={volumeTrackRef}
             role="slider"
+            tabIndex={0}
             aria-label="Âm lượng"
             aria-valuemin={0}
             aria-valuemax={100}
@@ -958,7 +1019,9 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
             onPointerMove={handleVolumePointerMove}
             onPointerUp={handleVolumePointerUp}
             onPointerCancel={handleVolumePointerUp}
-            className="relative h-3 flex items-center cursor-pointer touch-none transition-all duration-200"
+            onLostPointerCapture={() => {}}
+            onKeyDown={handleVolumeKeyDown}
+            className="relative h-3 flex items-center cursor-pointer touch-none transition-all duration-200 focus-visible:outline-2 focus-visible:outline-sky-500 rounded-full"
             style={{ width: showVolume || volumeHover ? 54 : 38 }}
           >
             <div className={`w-full h-1 rounded-full overflow-hidden ${trackBg}`}>
