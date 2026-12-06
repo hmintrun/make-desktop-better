@@ -17,6 +17,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
 use winreg::RegKey;
 
@@ -52,7 +53,8 @@ use crate::dock_tracker::{
 };
 use crate::taskbar::find_explorer_taskbar_hwnd;
 
-const RECONCILE_INTERVAL_MS: u32 = 3000;
+const RECONCILE_INTERVAL_MS: u32 = 10_000;
+const HEAVY_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const DEBOUNCE_EMIT_MS: u32 = 60;
 const MAX_COPYDATA_BYTES: usize = 65_536;
 
@@ -102,11 +104,11 @@ pub fn parse_shell_tray_data(bytes: &[u8]) -> Option<ParsedShellTrayMessage> {
         return None;
     }
 
-    let hwnd = (read_u32_le(nid, 4)? as i32) as isize;
+    let hwnd = read_u32_le(nid, 4)? as usize as isize;
     let u_id = read_u32_le(nid, 8)?;
     let u_flags = read_u32_le(nid, 12)?;
     let u_callback_message = read_u32_le(nid, 16)?;
-    let h_icon_raw = (read_u32_le(nid, 20)? as i32) as isize;
+    let h_icon_raw = read_u32_le(nid, 20)? as usize as isize;
 
     let tip = if (u_flags & NIF_TIP.0) != 0 {
         let tip_end = if nid_len >= 280 {
@@ -181,7 +183,7 @@ pub fn parse_notify_icon_rect_data(bytes: &[u8]) -> Option<(u32, isize, u32, [u8
         return None;
     }
     let sub = read_u32_le(bytes, 4)?;
-    let hwnd = (read_u32_le(bytes, 16)? as i32) as isize;
+    let hwnd = read_u32_le(bytes, 16)? as usize as isize;
     let u_id = read_u32_le(bytes, 20)?;
     let mut guid = [0u8; 16];
     guid.copy_from_slice(&bytes[24..40]);
@@ -295,7 +297,6 @@ pub fn is_fallback_tray_candidate(exe_path: &str) -> bool {
 #[derive(Debug, Clone)]
 struct NotifySettingMeta {
     exe_norm: String,
-    exe_raw: String,
     initial_tooltip: String,
     is_promoted: bool,
     icon_guid_norm: Option<String>,
@@ -317,6 +318,8 @@ struct TrackedNativeIcon {
     hidden: bool,
     icon_data_url: Option<String>,
     order: u64,
+    exe_hint: Option<String>,
+    resolve_pending: bool,
 }
 
 #[derive(Debug, Default)]
@@ -324,6 +327,8 @@ struct TrayStateInner {
     icons: HashMap<String, TrackedNativeIcon>,
     key_by_hwnd_uid: HashMap<(isize, u32), String>,
     registry_meta: Vec<NotifySettingMeta>,
+    fallback_items: Vec<(String, TrayIconItem)>,
+    last_heavy_refresh: Option<Instant>,
     last_anchor_xy: Option<(i32, i32)>,
     last_emitted_sig: String,
     next_order: u64,
@@ -331,6 +336,7 @@ struct TrayStateInner {
 
 struct TrayShared {
     inner: Mutex<TrayStateInner>,
+    known_folders: Mutex<HashMap<String, String>>,
     callback: TrayIconsCallback,
     tracking_enabled: AtomicBool,
     disposed: AtomicBool,
@@ -402,14 +408,12 @@ impl TrayPumpState {
                 }
             }
             if self.reconcile_timer_id == 0 {
-                // SAFETY: Installs periodic 3s reconciliation timer on this message pump.
+                // SAFETY: Installs the thread-scoped icon reconciliation timer.
                 let id = unsafe { SetTimer(HWND::default(), 0, RECONCILE_INTERVAL_MS, None) };
                 if id != 0 {
                     self.reconcile_timer_id = id;
                 }
             }
-            refresh_registry_meta(&self.shared);
-            emit_icons_if_changed(&self.shared, true);
         } else {
             self.teardown();
         }
@@ -454,6 +458,7 @@ impl SystemTrayMonitor {
         Self {
             shared: Arc::new(TrayShared {
                 inner: Mutex::new(TrayStateInner::default()),
+                known_folders: Mutex::new(HashMap::new()),
                 callback: Arc::new(on_icons),
                 tracking_enabled: AtomicBool::new(false),
                 disposed: AtomicBool::new(false),
@@ -638,13 +643,8 @@ fn tray_pump_thread(shared: Arc<TrayShared>, ready_tx: mpsc::SyncSender<u32>) {
         *slot.borrow_mut() = Some(TrayPumpState::new(Arc::clone(&shared)));
     });
 
-    if shared.tracking_enabled.load(Ordering::Acquire) {
-        ACTIVE_TRAY_PUMP.with(|slot| {
-            if let Some(state) = slot.borrow_mut().as_mut() {
-                state.sync_enabled(true);
-            }
-        });
-    }
+    let enabled = shared.tracking_enabled.load(Ordering::Acquire);
+    sync_pump_enabled(&shared, enabled);
 
     let _ = ready_tx.send(tid);
 
@@ -657,11 +657,7 @@ fn tray_pump_thread(shared: Arc<TrayShared>, ready_tx: mpsc::SyncSender<u32>) {
             match msg.message {
                 WM_TRAY_CONFIG_CHANGED => {
                     let enabled = shared.tracking_enabled.load(Ordering::Acquire);
-                    ACTIVE_TRAY_PUMP.with(|slot| {
-                        if let Some(state) = slot.borrow_mut().as_mut() {
-                            state.sync_enabled(enabled);
-                        }
-                    });
+                    sync_pump_enabled(&shared, enabled);
                 }
                 WM_TRAY_REQUEST_SNAPSHOT => {
                     let rebroadcast = msg.wParam.0 != 0;
@@ -685,7 +681,10 @@ fn tray_pump_thread(shared: Arc<TrayShared>, ready_tx: mpsc::SyncSender<u32>) {
                             }
                         }
                         prune_dead_icons(&shared);
-                        refresh_registry_meta(&shared);
+                        if rebroadcast {
+                            refresh_registry_meta(&shared);
+                        }
+                        resolve_pending_icons(&shared);
                         emit_icons_if_changed(&shared, true);
                     }
                 }
@@ -707,6 +706,7 @@ fn tray_pump_thread(shared: Arc<TrayShared>, ready_tx: mpsc::SyncSender<u32>) {
                         if do_reconcile {
                             reconcile_proxy_and_icons(&shared);
                         } else if do_emit {
+                            resolve_pending_icons(&shared);
                             emit_icons_if_changed(&shared, false);
                         }
                     }
@@ -724,6 +724,19 @@ fn tray_pump_thread(shared: Arc<TrayShared>, ready_tx: mpsc::SyncSender<u32>) {
             state.teardown();
         }
     });
+}
+
+fn sync_pump_enabled(shared: &Arc<TrayShared>, enabled: bool) {
+    ACTIVE_TRAY_PUMP.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.sync_enabled(enabled);
+        }
+    });
+    if enabled {
+        refresh_registry_meta(shared);
+        resolve_pending_icons(shared);
+        emit_icons_if_changed(shared, true);
+    }
 }
 
 fn create_proxy_tray_window(shared: &Arc<TrayShared>) -> HWND {
@@ -986,43 +999,10 @@ fn handle_parsed_tray_message(shared: &TrayShared, parsed: ParsedShellTrayMessag
     }
 
     let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-    let need_exe_resolve = guard.icons.get(&key).is_none_or(|e| e.exe_path.is_empty());
-
-    let (resolved_exe, resolved_proc) = if need_exe_resolve {
-        let raw_exe = if pid != 0 {
-            query_process_exe_path(pid, None)
-        } else {
-            String::new()
-        };
-        let exe_path = if !raw_exe.is_empty() {
-            raw_exe
-        } else if let Some(ref hint) = parsed.exe_hint {
-            expand_known_folder_path(hint)
-        } else {
-            String::new()
-        };
-        let proc_name = derive_process_name(&exe_path, None);
-        (exe_path, proc_name)
-    } else {
-        (String::new(), String::new())
-    };
-
     let next_order = guard.next_order;
     if !guard.icons.contains_key(&key) {
         guard.next_order = next_order.saturating_add(1);
     }
-
-    let fallback_icon = if extracted_icon.is_none()
-        && guard
-            .icons
-            .get(&key)
-            .is_none_or(|e| e.icon_data_url.is_none())
-        && !resolved_exe.is_empty()
-    {
-        extract_icon_data_url(&resolved_exe, 0, "", &resolved_exe, HWND::default())
-    } else {
-        None
-    };
 
     let entry = guard
         .icons
@@ -1032,8 +1012,8 @@ fn handle_parsed_tray_message(shared: &TrayShared, parsed: ParsedShellTrayMessag
             hwnd: parsed.hwnd,
             u_id: parsed.u_id,
             pid,
-            process_name: resolved_proc.clone(),
-            exe_path: resolved_exe.clone(),
+            process_name: String::new(),
+            exe_path: String::new(),
             u_callback_message: 0,
             u_version: 0,
             guid_item: parsed.guid_item,
@@ -1041,18 +1021,23 @@ fn handle_parsed_tray_message(shared: &TrayShared, parsed: ParsedShellTrayMessag
             hidden: false,
             icon_data_url: None,
             order: next_order,
+            exe_hint: None,
+            resolve_pending: true,
         });
 
     entry.hwnd = parsed.hwnd;
     entry.u_id = parsed.u_id;
-    if pid != 0 {
+    if pid != 0 && pid != entry.pid {
         entry.pid = pid;
+        entry.process_name.clear();
+        entry.exe_path.clear();
+        entry.icon_data_url = None;
+        entry.exe_hint = None;
+        entry.resolve_pending = true;
     }
-    if entry.exe_path.is_empty() && !resolved_exe.is_empty() {
-        entry.exe_path = resolved_exe;
-    }
-    if entry.process_name.is_empty() && !resolved_proc.is_empty() {
-        entry.process_name = resolved_proc;
+    if parsed.exe_hint.is_some() && entry.exe_path.is_empty() && entry.exe_hint != parsed.exe_hint {
+        entry.exe_hint = parsed.exe_hint;
+        entry.resolve_pending = true;
     }
     if (parsed.u_flags & NIF_MESSAGE.0) != 0 && parsed.u_callback_message != 0 {
         entry.u_callback_message = parsed.u_callback_message;
@@ -1066,7 +1051,7 @@ fn handle_parsed_tray_message(shared: &TrayShared, parsed: ParsedShellTrayMessag
     if (parsed.u_flags & NIF_STATE.0) != 0 && (parsed.dw_state_mask & NIS_HIDDEN.0) != 0 {
         entry.hidden = (parsed.dw_state & NIS_HIDDEN.0) != 0;
     }
-    if let Some(url) = extracted_icon.or(fallback_icon) {
+    if let Some(url) = extracted_icon {
         entry.icon_data_url = Some(url);
     }
 
@@ -1083,29 +1068,98 @@ fn reconcile_proxy_and_icons(shared: &Arc<TrayShared>) {
             }
         }
     });
-    prune_dead_icons(shared);
-    refresh_registry_meta(shared);
-    emit_icons_if_changed(shared, false);
+    let pruned = prune_dead_icons(shared);
+    let heavy_refresh = shared
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last_heavy_refresh
+        .is_none_or(|last| last.elapsed() >= HEAVY_REFRESH_INTERVAL);
+    if heavy_refresh {
+        refresh_registry_meta(shared);
+    }
+    if pruned || heavy_refresh {
+        emit_icons_if_changed(shared, false);
+    }
 }
 
-fn prune_dead_icons(shared: &Arc<TrayShared>) {
+fn prune_dead_icons(shared: &Arc<TrayShared>) -> bool {
     let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-    let dead_keys: Vec<(String, (isize, u32))> = guard
-        .icons
-        .iter()
-        .filter(|(_, item)| valid_hwnd(item.hwnd).is_none())
-        .map(|(k, item)| (k.clone(), (item.hwnd, item.u_id)))
-        .collect();
-    for (key, pair) in dead_keys {
-        guard.icons.remove(&key);
-        guard.key_by_hwnd_uid.remove(&pair);
+    let TrayStateInner {
+        icons,
+        key_by_hwnd_uid,
+        ..
+    } = &mut *guard;
+    let before = icons.len();
+    icons.retain(|_, item| {
+        if valid_hwnd(item.hwnd).is_some() {
+            true
+        } else {
+            key_by_hwnd_uid.remove(&(item.hwnd, item.u_id));
+            false
+        }
+    });
+    icons.len() != before
+}
+
+fn resolve_pending_icons(shared: &TrayShared) {
+    let pending = {
+        let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .icons
+            .values_mut()
+            .filter_map(|entry| {
+                std::mem::take(&mut entry.resolve_pending).then(|| {
+                    (
+                        entry.id.clone(),
+                        entry.pid,
+                        entry.order,
+                        entry.exe_hint.clone(),
+                        entry.icon_data_url.is_none(),
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    for (id, pid, order, hint, needs_icon) in pending {
+        let mut path = if pid != 0 {
+            query_process_exe_path(pid, None)
+        } else {
+            String::new()
+        };
+        if path.is_empty() {
+            if let Some(hint) = hint {
+                path = expand_known_folder_path(shared, &hint);
+            }
+        }
+        let icon = if needs_icon && !path.is_empty() {
+            extract_icon_data_url(&path, 0, "", &path, HWND::default())
+        } else {
+            None
+        };
+        // STA shell calls can dispatch window messages, so recheck the entry after returning.
+        let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard
+            .icons
+            .get_mut(&id)
+            .filter(|entry| entry.pid == pid && entry.order == order && !entry.resolve_pending)
+        {
+            entry.process_name = derive_process_name(&path, None);
+            entry.exe_path = path;
+            if entry.icon_data_url.is_none() {
+                entry.icon_data_url = icon;
+            }
+        }
     }
 }
 
 fn refresh_registry_meta(shared: &Arc<TrayShared>) {
-    let meta = read_notify_icon_settings_registry();
+    let meta = read_notify_icon_settings_registry(shared);
+    let fallback = collect_fallback_items(&meta);
     let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
     guard.registry_meta = meta;
+    guard.fallback_items = fallback;
+    guard.last_heavy_refresh = Some(Instant::now());
 }
 
 fn emit_icons_if_changed(shared: &Arc<TrayShared>, force: bool) {
@@ -1128,18 +1182,14 @@ fn emit_icons_if_changed(shared: &Arc<TrayShared>, force: bool) {
 }
 
 fn build_merged_tray_items(shared: &Arc<TrayShared>) -> Vec<TrayIconItem> {
-    let (native_icons, registry_meta) = {
-        let guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            guard.icons.values().cloned().collect::<Vec<_>>(),
-            guard.registry_meta.clone(),
-        )
-    };
+    let guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let native_icons = &guard.icons;
+    let registry_meta = &guard.registry_meta;
 
     let mut result: Vec<TrayIconItem> = Vec::with_capacity(native_icons.len() + 4);
     let mut seen_exe_norms: HashSet<String> = HashSet::new();
 
-    for native in native_icons {
+    for native in native_icons.values() {
         if native.hidden {
             continue;
         }
@@ -1149,7 +1199,7 @@ fn build_merged_tray_items(shared: &Arc<TrayShared>) -> Vec<TrayIconItem> {
         }
 
         let guid_norm = native.guid_item.map(|g| format_guid_bytes(&g));
-        let meta = find_matching_meta(&registry_meta, guid_norm.as_deref(), &exe_norm);
+        let meta = find_matching_meta(registry_meta, guid_norm.as_deref(), &exe_norm);
         let is_promoted = meta.is_some_and(|m| m.is_promoted);
 
         let tooltip = if !native.tooltip.trim().is_empty() {
@@ -1169,15 +1219,16 @@ fn build_merged_tray_items(shared: &Arc<TrayShared>) -> Vec<TrayIconItem> {
 
         let icon_data_url = native
             .icon_data_url
+            .clone()
             .or_else(|| meta.and_then(|m| m.snapshot_data_url.clone()));
 
         result.push(TrayIconItem {
-            id: native.id,
+            id: native.id.clone(),
             hwnd: native.hwnd.to_string(),
             u_id: native.u_id,
             pid: native.pid,
-            process_name: native.process_name,
-            exe_path: native.exe_path,
+            process_name: native.process_name.clone(),
+            exe_path: native.exe_path.clone(),
             title,
             tooltip: effective_tooltip,
             icon_data_url,
@@ -1187,68 +1238,81 @@ fn build_merged_tray_items(shared: &Arc<TrayShared>) -> Vec<TrayIconItem> {
         });
     }
 
-    // Add background-only running apps present in `NotifyIconSettings` that didn't answer `TaskbarCreated` yet.
-    if !registry_meta.is_empty() {
-        let proc_map = build_process_exe_map();
-        let visible_pids = collect_visible_app_pids();
-        let self_pid = std::process::id();
-        let mut fallback_order = 1_000_000u64;
+    result.extend(
+        guard
+            .fallback_items
+            .iter()
+            .filter(|(path, _)| !seen_exe_norms.contains(path))
+            .map(|(_, item)| item.clone()),
+    );
+    result.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.title.cmp(&b.title)));
+    result
+}
 
-        for (pid, snap_name) in &proc_map {
-            if *pid == 0 || *pid == self_pid || visible_pids.contains(pid) {
-                continue;
-            }
-            let exe_path = query_process_exe_path(*pid, Some(snap_name));
-            let exe_norm = normalize_exe_path(&exe_path);
-            if exe_norm.is_empty()
-                || seen_exe_norms.contains(&exe_norm)
-                || !is_fallback_tray_candidate(&exe_path)
-            {
-                continue;
-            }
-            let Some(meta) = registry_meta.iter().find(|m| {
-                !m.exe_norm.is_empty() && m.exe_norm == exe_norm && m.snapshot_data_url.is_some()
-            }) else {
-                continue;
-            };
-            seen_exe_norms.insert(exe_norm.clone());
+fn collect_fallback_items(registry_meta: &[NotifySettingMeta]) -> Vec<(String, TrayIconItem)> {
+    let candidates: HashMap<_, _> = registry_meta
+        .iter()
+        .filter(|meta| {
+            meta.snapshot_data_url.is_some() && is_fallback_tray_candidate(&meta.exe_norm)
+        })
+        .map(|meta| (meta.exe_norm.as_str(), meta))
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let candidate_names: HashSet<_> = candidates
+        .keys()
+        .filter_map(|path| Path::new(path).file_name()?.to_str())
+        .collect();
+    let visible_pids = collect_visible_app_pids();
+    let self_pid = std::process::id();
+    let mut processes: Vec<_> = build_process_exe_map().into_iter().collect();
+    processes.sort_unstable_by_key(|(pid, _)| *pid);
 
-            let process_name = derive_process_name(&exe_path, Some(snap_name));
-            let tooltip = meta.initial_tooltip.trim().to_string();
-            let title = format_tray_app_title(&exe_path, &process_name, &tooltip);
-            let effective_tooltip = if tooltip.is_empty() {
-                title.clone()
-            } else {
-                tooltip
-            };
-            let icon_data_url = meta
-                .snapshot_data_url
-                .clone()
-                .or_else(|| extract_icon_data_url(&exe_path, 0, "", &exe_path, HWND::default()));
-
-            result.push(TrayIconItem {
+    let mut result = Vec::new();
+    let mut seen_paths = HashSet::new();
+    for (pid, snapshot_name) in processes {
+        if pid == 0
+            || pid == self_pid
+            || visible_pids.contains(&pid)
+            || !candidate_names.contains(snapshot_name.to_lowercase().as_str())
+        {
+            continue;
+        }
+        let exe_path = query_process_exe_path(pid, Some(&snapshot_name));
+        let exe_norm = normalize_exe_path(&exe_path);
+        let Some(meta) = candidates.get(exe_norm.as_str()) else {
+            continue;
+        };
+        if !seen_paths.insert(meta.exe_norm.as_str()) {
+            continue;
+        }
+        let process_name = derive_process_name(&exe_path, Some(&snapshot_name));
+        let tooltip = meta.initial_tooltip.trim().to_string();
+        let title = format_tray_app_title(&exe_path, &process_name, &tooltip);
+        let tooltip = if tooltip.is_empty() {
+            title.clone()
+        } else {
+            tooltip
+        };
+        result.push((
+            exe_norm,
+            TrayIconItem {
                 id: format!("fallback:{exe_path}"),
                 hwnd: "0".to_string(),
                 u_id: 0,
-                pid: *pid,
+                pid,
                 process_name,
-                exe_path: if !exe_path.is_empty() {
-                    exe_path
-                } else {
-                    meta.exe_raw.clone()
-                },
+                exe_path,
                 title,
-                tooltip: effective_tooltip,
-                icon_data_url,
+                tooltip,
+                icon_data_url: meta.snapshot_data_url.clone(),
                 is_promoted: meta.is_promoted,
                 is_native: false,
-                order: fallback_order,
-            });
-            fallback_order = fallback_order.saturating_add(1);
-        }
+                order: 1_000_000 + result.len() as u64,
+            },
+        ));
     }
-
-    result.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.title.cmp(&b.title)));
     result
 }
 
@@ -1271,7 +1335,7 @@ fn find_matching_meta<'a>(
     None
 }
 
-fn read_notify_icon_settings_registry() -> Vec<NotifySettingMeta> {
+fn read_notify_icon_settings_registry(shared: &TrayShared) -> Vec<NotifySettingMeta> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let Ok(root) = hkcu.open_subkey_with_flags(NOTIFY_SETTINGS_REG_PATH, KEY_READ) else {
         return Vec::new();
@@ -1283,7 +1347,7 @@ fn read_notify_icon_settings_registry() -> Vec<NotifySettingMeta> {
             continue;
         };
         let raw_exe: String = sub.get_value("ExecutablePath").unwrap_or_default();
-        let expanded_exe = expand_known_folder_path(&raw_exe);
+        let expanded_exe = expand_known_folder_path(shared, &raw_exe);
         let exe_norm = normalize_exe_path(&expanded_exe);
         let initial_tooltip: String = sub.get_value("InitialTooltip").unwrap_or_default();
         let promoted_val: u32 = sub.get_value("IsPromoted").unwrap_or(0);
@@ -1301,7 +1365,6 @@ fn read_notify_icon_settings_registry() -> Vec<NotifySettingMeta> {
 
         out.push(NotifySettingMeta {
             exe_norm,
-            exe_raw: expanded_exe,
             initial_tooltip,
             is_promoted: promoted_val == 1,
             icon_guid_norm,
@@ -1311,7 +1374,7 @@ fn read_notify_icon_settings_registry() -> Vec<NotifySettingMeta> {
     out
 }
 
-fn expand_known_folder_path(raw: &str) -> String {
+fn expand_known_folder_path(shared: &TrayShared, raw: &str) -> String {
     let trimmed = raw.trim();
     if !trimmed.starts_with('{') {
         return trimmed.to_string();
@@ -1321,19 +1384,37 @@ fn expand_known_folder_path(raw: &str) -> String {
     };
     let guid_str = &trimmed[..=close_idx];
     let rest = trimmed[(close_idx + 1)..].trim_start_matches(['\\', '/']);
-    let guid_wide = to_wide_null(guid_str);
-
-    // SAFETY: `CLSIDFromString` parses a braced GUID string; `SHGetKnownFolderPath` allocates
-    // a wide string freed via `CoTaskMemFree`.
-    let resolved_dir = unsafe {
-        let Ok(guid) = CLSIDFromString(PCWSTR(guid_wide.as_ptr())) else {
-            return trimmed.to_string();
+    let cache_key = guid_str.to_ascii_lowercase();
+    let cached = shared
+        .known_folders
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+        .cloned();
+    let resolved_dir = if let Some(dir) = cached {
+        dir
+    } else {
+        let guid_wide = to_wide_null(guid_str);
+        // SAFETY: SHGetKnownFolderPath returns a string allocated with CoTaskMemAlloc.
+        let dir = unsafe {
+            let Ok(guid) = CLSIDFromString(PCWSTR(guid_wide.as_ptr())) else {
+                return trimmed.to_string();
+            };
+            let Ok(pwstr) = SHGetKnownFolderPath(&guid, KNOWN_FOLDER_FLAG(0), HANDLE::default())
+            else {
+                return trimmed.to_string();
+            };
+            let dir = pwstr.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(pwstr.0.cast::<c_void>()));
+            dir
         };
-        let Ok(pwstr) = SHGetKnownFolderPath(&guid, KNOWN_FOLDER_FLAG(0), HANDLE::default()) else {
-            return trimmed.to_string();
-        };
-        let dir = pwstr.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(pwstr.0.cast::<c_void>()));
+        let mut cache = shared
+            .known_folders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !dir.is_empty() && cache.len() < 128 {
+            cache.insert(cache_key, dir.clone());
+        }
         dir
     };
 
@@ -1742,6 +1823,24 @@ mod tests {
         assert_eq!(sub, 2);
         assert_eq!(hwnd, 0x0079_0C9C);
         assert_eq!(uid, 0x42);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn tray_handles_are_zero_extended_from_the_wire() {
+        let mut tray = [0u8; 8 + 152];
+        write_u32_le(&mut tray, 0, SHELLTRAYDATA_MAGIC);
+        write_u32_le(&mut tray, 8, 152);
+        write_u32_le(&mut tray, 8 + 4, 0xF123_4567);
+        write_u32_le(&mut tray, 8 + 20, 0xFEDC_BA98);
+        let parsed = parse_shell_tray_data(&tray).unwrap();
+        assert_eq!(parsed.hwnd, 0xF123_4567);
+        assert_eq!(parsed.h_icon_raw, 0xFEDC_BA98);
+
+        let mut rect = [0u8; 40];
+        write_u32_le(&mut rect, 0, SHELLTRAYDATA_MAGIC);
+        write_u32_le(&mut rect, 16, 0xF123_4567);
+        assert_eq!(parse_notify_icon_rect_data(&rect).unwrap().1, 0xF123_4567);
     }
 
     #[test]

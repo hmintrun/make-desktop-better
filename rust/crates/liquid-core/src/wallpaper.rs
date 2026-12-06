@@ -88,9 +88,7 @@ pub fn map_wallpaper_style(style_raw: Option<&str>, tile_raw: Option<&str>) -> W
 }
 
 fn sha1_digest_and_hex(bytes: &[u8]) -> ([u8; 20], String) {
-    let mut hasher = Sha1::new();
-    hasher.update(bytes);
-    let digest_arr: [u8; 20] = hasher.finalize().into();
+    let digest_arr: [u8; 20] = Sha1::digest(bytes).into();
     let mut hex_str = String::with_capacity(40);
     for b in digest_arr {
         use std::fmt::Write as _;
@@ -99,25 +97,25 @@ fn sha1_digest_and_hex(bytes: &[u8]) -> ([u8; 20], String) {
     (digest_arr, hex_str)
 }
 
-#[cfg(windows)]
-fn read_desktop_registry_value(value_name: &str) -> Option<String> {
-    use winreg::enums::HKEY_CURRENT_USER;
-    use winreg::RegKey;
+fn read_desktop_wallpaper() -> (Option<PathBuf>, WallpaperStyle) {
+    #[cfg(windows)]
+    {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
 
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let desktop = hkcu.open_subkey("Control Panel\\Desktop").ok()?;
-    let val: String = desktop.get_value(value_name).ok()?;
-    let trimmed = val.trim().trim_end_matches('\0').trim().to_string();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
+        if let Ok(desktop) = RegKey::predef(HKEY_CURRENT_USER).open_subkey("Control Panel\\Desktop")
+        {
+            let path = desktop
+                .get_value::<String, _>("WallPaper")
+                .ok()
+                .filter(|value| !value.trim_end_matches('\0').is_empty())
+                .map(|value| PathBuf::from(value.trim_end_matches('\0')));
+            let style = desktop.get_value::<String, _>("WallpaperStyle").ok();
+            let tile = desktop.get_value::<String, _>("TileWallpaper").ok();
+            return (path, map_wallpaper_style(style.as_deref(), tile.as_deref()));
+        }
     }
-}
-
-#[cfg(not(windows))]
-fn read_desktop_registry_value(_value_name: &str) -> Option<String> {
-    None
+    (None, WallpaperStyle::Fill)
 }
 
 fn default_transcoded_wallpaper_path() -> PathBuf {
@@ -144,7 +142,14 @@ struct ManagerInner {
     cache: Option<CachedWallpaper>,
     revision: u64,
     last_watch_refresh: Option<Instant>,
+    digest: [u8; 20],
+}
+
+#[derive(Default)]
+struct WatchState {
     watcher: Option<RecommendedWatcher>,
+    #[cfg(windows)]
+    registry_poll: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
 }
 
 #[derive(Clone)]
@@ -152,6 +157,8 @@ pub struct WallpaperManager {
     transcoded_path: PathBuf,
     fallback_path_override: Option<PathBuf>,
     style_override: Option<WallpaperStyle>,
+    prefer_registry_path: bool,
+    watching: Arc<Mutex<WatchState>>,
     inner: Arc<Mutex<ManagerInner>>,
     tx: broadcast::Sender<WallpaperInfo>,
 }
@@ -164,7 +171,10 @@ impl Default for WallpaperManager {
 
 impl WallpaperManager {
     pub fn new() -> Self {
-        Self::with_paths(default_transcoded_wallpaper_path(), None, None)
+        Self {
+            prefer_registry_path: true,
+            ..Self::with_paths(default_transcoded_wallpaper_path(), None, None)
+        }
     }
 
     pub fn with_transcoded_path(transcoded_path: PathBuf) -> Self {
@@ -181,11 +191,13 @@ impl WallpaperManager {
             transcoded_path,
             fallback_path_override,
             style_override,
+            prefer_registry_path: false,
+            watching: Arc::new(Mutex::new(WatchState::default())),
             inner: Arc::new(Mutex::new(ManagerInner {
                 cache: None,
                 revision: 0,
                 last_watch_refresh: None,
-                watcher: None,
+                digest: [0; 20],
             })),
             tx,
         }
@@ -235,52 +247,57 @@ impl WallpaperManager {
         monitor_h: u32,
         style: Option<WallpaperStyle>,
     ) -> Result<Vec<u8>, String> {
-        let (cached, _) = self
-            .get_cached_wallpaper()
+        let cached_with_digest = || {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .cache
+                .as_ref()
+                .map(|cached| (Arc::clone(&cached.bytes), cached.style, guard.digest))
+        };
+        let (bytes, cached_style, digest) = cached_with_digest()
             .or_else(|| {
                 self.refresh(false);
-                self.get_cached_wallpaper()
+                cached_with_digest()
             })
             .ok_or_else(|| "No active wallpaper available".to_string())?;
 
-        generate_preblurred_jpeg(
-            &cached.bytes,
+        generate_preblurred_with_digest(
+            &bytes,
+            digest,
             blur_px,
             monitor_w,
             monitor_h,
-            style.unwrap_or(cached.style),
+            style.unwrap_or(cached_style),
         )
     }
 
-    fn resolve_active_path(&self) -> Option<PathBuf> {
+    fn resolve_active_path(&self, registry_path: Option<&Path>) -> Option<PathBuf> {
+        let registry_path = registry_path.filter(|path| is_non_empty_file(path));
+        if self.prefer_registry_path {
+            // Prefer decodable originals so external files can change independently of Themes.
+            if let Some(path) = registry_path.filter(|p| {
+                image::ImageFormat::from_path(p).is_ok_and(|format| format.reading_enabled())
+            }) {
+                return Some(path.to_path_buf());
+            }
+        }
         if is_non_empty_file(&self.transcoded_path) {
             return Some(self.transcoded_path.clone());
         }
-        if let Some(fallback) = &self.fallback_path_override {
-            if is_non_empty_file(fallback) {
-                return Some(fallback.clone());
-            }
+        if let Some(fallback) = self
+            .fallback_path_override
+            .as_ref()
+            .filter(|p| is_non_empty_file(p))
+        {
+            return Some(fallback.clone());
         }
-        if let Some(reg_wallpaper) = read_desktop_registry_value("WallPaper") {
-            let p = PathBuf::from(reg_wallpaper);
-            if is_non_empty_file(&p) {
-                return Some(p);
-            }
-        }
-        None
-    }
-
-    fn read_style(&self) -> WallpaperStyle {
-        if let Some(style) = self.style_override {
-            return style;
-        }
-        let style_val = read_desktop_registry_value("WallpaperStyle");
-        let tile_val = read_desktop_registry_value("TileWallpaper");
-        map_wallpaper_style(style_val.as_deref(), tile_val.as_deref())
+        registry_path.map(Path::to_path_buf)
     }
 
     pub fn refresh(&self, emit_if_changed: bool) -> bool {
-        let Some(active_path) = self.resolve_active_path() else {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (registry_path, registry_style) = read_desktop_wallpaper();
+        let Some(active_path) = self.resolve_active_path(registry_path.as_deref()) else {
             return false;
         };
         let Ok(meta) = fs::metadata(&active_path) else {
@@ -291,81 +308,97 @@ impl WallpaperManager {
         }
         let modified = meta.modified().ok();
         let size = meta.len();
-        let style = self.read_style();
+        let style = self.style_override.unwrap_or(registry_style);
 
-        {
-            let guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(existing) = guard.cache.as_ref() {
-                if existing.source_path == active_path
-                    && existing.modified.is_some()
-                    && existing.modified == modified
-                    && existing.size == size
-                    && existing.style == style
-                {
-                    return false;
-                }
+        let changed = if let Some(existing) = guard.cache.as_mut().filter(|existing| {
+            existing.source_path == active_path
+                && modified.is_some()
+                && existing.modified == modified
+                && existing.size == size
+        }) {
+            let changed = existing.style != style;
+            existing.style = style;
+            changed
+        } else {
+            let Ok(bytes) = fs::read(&active_path) else {
+                return false;
+            };
+            if bytes.is_empty() {
+                return false;
             }
-        }
-
-        let Ok(bytes) = fs::read(&active_path) else {
-            return false;
-        };
-        if bytes.is_empty() {
-            return false;
-        }
-
-        let (_, sha1_hex) = sha1_digest_and_hex(&bytes);
-        let mime_type = sniff_mime_type(&bytes);
-
-        let mut emitted_info: Option<WallpaperInfo> = None;
-        let changed = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let is_changed = guard
+            let (digest, sha1_hex) = sha1_digest_and_hex(&bytes);
+            let changed = guard
                 .cache
                 .as_ref()
-                .is_none_or(|c| c.sha1_hex != sha1_hex || c.style != style);
-
+                .is_none_or(|c| guard.digest != digest || c.style != style);
+            guard.digest = digest;
             guard.cache = Some(CachedWallpaper {
+                mime_type: sniff_mime_type(&bytes),
                 bytes: Arc::new(bytes),
-                mime_type,
                 sha1_hex,
                 modified,
                 size,
                 source_path: active_path,
                 style,
             });
-
-            if is_changed {
-                guard.revision += 1;
-                if emit_if_changed {
-                    emitted_info = Some(build_wallpaper_info(guard.revision, style));
-                }
-            }
-            is_changed
+            changed
         };
-
-        if let Some(info) = emitted_info {
-            let _ = self.tx.send(info);
+        if changed {
+            guard.revision += 1;
+            if emit_if_changed {
+                let _ = self.tx.send(build_wallpaper_info(guard.revision, style));
+            }
         }
         changed
     }
 
     pub fn start_watching(&self) {
-        let Some(themes_dir) = self.transcoded_path.parent().map(Path::to_path_buf) else {
-            return;
+        let mut watch = self.watching.lock().unwrap_or_else(|e| e.into_inner());
+        // Watch callbacks may outlive the last UI handle. Only retain weak cache access.
+        let inner = Arc::downgrade(&self.inner);
+        let transcoded_path = self.transcoded_path.clone();
+        let fallback_path_override = self.fallback_path_override.clone();
+        let style_override = self.style_override;
+        let prefer_registry_path = self.prefer_registry_path;
+        let tx = self.tx.clone();
+        let manager = move || {
+            Some(Self {
+                transcoded_path: transcoded_path.clone(),
+                fallback_path_override: fallback_path_override.clone(),
+                style_override,
+                prefer_registry_path,
+                watching: Arc::default(),
+                inner: inner.upgrade()?,
+                tx: tx.clone(),
+            })
         };
-        if !themes_dir.exists() {
-            return;
+
+        #[cfg(windows)]
+        if watch.registry_poll.is_none() {
+            let (stop, poll) = std::sync::mpsc::channel();
+            let manager = manager.clone();
+            if let Ok(worker) = std::thread::Builder::new()
+                .name("liquid-wallpaper-registry".into())
+                .spawn(move || {
+                    while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                        poll.recv_timeout(Duration::from_secs(15))
+                    {
+                        let Some(mgr) = manager() else { break };
+                        mgr.refresh(true);
+                    }
+                })
+            {
+                watch.registry_poll = Some((stop, worker));
+            }
         }
 
+        if watch.watcher.is_some() {
+            return;
+        }
+        let Some(themes_dir) = self.transcoded_path.parent().filter(|p| p.is_dir()) else {
+            return;
+        };
         let target_name = self.transcoded_path.file_name().map(|n| n.to_os_string());
-        let mgr = self.clone();
 
         let watcher_res = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             let Ok(event) = res else {
@@ -383,6 +416,7 @@ impl WallpaperManager {
                 return;
             }
 
+            let Some(mgr) = manager() else { return };
             let should_run = {
                 let mut guard = mgr
                     .inner
@@ -406,24 +440,22 @@ impl WallpaperManager {
 
         if let Ok(mut watcher) = watcher_res {
             if watcher
-                .watch(&themes_dir, RecursiveMode::NonRecursive)
+                .watch(themes_dir, RecursiveMode::NonRecursive)
                 .is_ok()
             {
-                let mut guard = self
-                    .inner
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.watcher = Some(watcher);
+                watch.watcher = Some(watcher);
             }
         }
     }
 
     pub fn stop_watching(&self) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.watcher = None;
+        let mut watch = self.watching.lock().unwrap_or_else(|e| e.into_inner());
+        watch.watcher = None;
+        #[cfg(windows)]
+        if let Some((stop, worker)) = watch.registry_poll.take() {
+            let _ = stop.send(());
+            let _ = worker.join();
+        }
     }
 }
 
@@ -458,6 +490,24 @@ pub fn generate_preblurred_jpeg(
     monitor_h: u32,
     style: WallpaperStyle,
 ) -> Result<Vec<u8>, String> {
+    generate_preblurred_with_digest(
+        raw_bytes,
+        Sha1::digest(raw_bytes).into(),
+        blur_px,
+        monitor_w,
+        monitor_h,
+        style,
+    )
+}
+
+fn generate_preblurred_with_digest(
+    raw_bytes: &[u8],
+    digest: [u8; 20],
+    blur_px: f32,
+    monitor_w: u32,
+    monitor_h: u32,
+    style: WallpaperStyle,
+) -> Result<Vec<u8>, String> {
     if raw_bytes.is_empty() {
         return Err("Wallpaper image buffer is empty".to_string());
     }
@@ -472,9 +522,8 @@ pub fn generate_preblurred_jpeg(
     let safe_w = monitor_w.max(1);
     let safe_h = monitor_h.max(1);
 
-    let (sha1_digest, _) = sha1_digest_and_hex(raw_bytes);
     let cache_key = BlurCacheKey {
-        sha1: sha1_digest,
+        sha1: digest,
         blur_half_steps,
         monitor_w: safe_w,
         monitor_h: safe_h,
@@ -505,7 +554,7 @@ pub fn generate_preblurred_jpeg(
 
     let effective_sigma = rounded_blur * (scale as f32);
     if effective_sigma > 0.1 {
-        separable_gaussian_blur_rgb(&mut canvas, effective_sigma);
+        box_gaussian_blur_rgb(&mut canvas, effective_sigma);
     }
 
     let mut jpeg_buf = Vec::with_capacity((canvas_w as usize * canvas_h as usize) / 3);
@@ -635,78 +684,73 @@ fn apply_saturate_and_contrast_in_place(img: &mut RgbImage, saturation: f32, con
     }
 }
 
-/// Fast 2-pass separable 1D Gaussian blur with edge-clamped boundary sampling.
-fn separable_gaussian_blur_rgb(img: &mut RgbImage, sigma: f32) {
-    let w = img.width() as usize;
-    let h = img.height() as usize;
-    if w == 0 || h == 0 || sigma <= 0.1 {
+/// Approximate a Gaussian with three separable box passes.
+fn box_gaussian_blur_rgb(img: &mut RgbImage, sigma: f32) {
+    let width = img.width() as usize;
+    let height = img.height() as usize;
+    if width == 0 || height == 0 || !sigma.is_finite() || sigma <= 0.1 {
         return;
     }
 
-    let radius = ((sigma * 2.5).ceil() as usize).clamp(1, 64);
-    let two_sigma_sq = 2.0 * sigma * sigma;
-    let mut kernel = Vec::with_capacity(radius * 2 + 1);
-    let mut sum = 0.0_f32;
-    for i in -(radius as isize)..=(radius as isize) {
-        let dist_sq = (i * i) as f32;
-        let w_val = (-dist_sq / two_sigma_sq).exp();
-        kernel.push(w_val);
-        sum += w_val;
-    }
-    if sum > 0.0 {
-        for w_val in &mut kernel {
-            *w_val /= sum;
+    // Combine two adjacent odd widths to approximate the requested variance.
+    let variance = f64::from(sigma.min(64.0)).powi(2);
+    let lower = ((4.0 * variance + 1.0).sqrt() as usize).max(1) | 1;
+    let lower = if (lower * lower) as f64 > 4.0 * variance + 1.0 {
+        lower - 2
+    } else {
+        lower
+    };
+    let upper = lower + 2;
+    let ideal_count = (3.0 * (upper * upper - 1) as f64 - 12.0 * variance)
+        / (upper * upper - lower * lower) as f64;
+    let narrow_passes = ideal_count.round().clamp(0.0, 3.0) as usize;
+    let mut scratch = vec![0u8; width * height * 3];
+    let pixels = img.as_mut();
+    for pass in 0..3 {
+        let radius = if pass < narrow_passes {
+            lower / 2
+        } else {
+            upper / 2
+        };
+        if radius > 0 {
+            box_pass(pixels, &mut scratch, width, height, 3, width * 3, radius);
+            box_pass(&scratch, pixels, height, width, width * 3, 3, radius);
         }
     }
+}
 
-    let src = img.as_raw();
-    let mut horiz = vec![0_u8; src.len()];
-    let r_isize = radius as isize;
-    let max_x = (w - 1) as isize;
-    let max_y = (h - 1) as isize;
-
-    // Horizontal pass
-    for y in 0..h {
-        let row_offset = y * w * 3;
-        for x in 0..w {
-            let mut acc_r = 0.0_f32;
-            let mut acc_g = 0.0_f32;
-            let mut acc_b = 0.0_f32;
-            for (k_idx, &kw) in kernel.iter().enumerate() {
-                let tap_x = ((x as isize) + (k_idx as isize) - r_isize).clamp(0, max_x) as usize;
-                let idx = row_offset + tap_x * 3;
-                acc_r += f32::from(src[idx]) * kw;
-                acc_g += f32::from(src[idx + 1]) * kw;
-                acc_b += f32::from(src[idx + 2]) * kw;
+fn box_pass(
+    src: &[u8],
+    dst: &mut [u8],
+    line_len: usize,
+    line_count: usize,
+    step: usize,
+    line_stride: usize,
+    radius: usize,
+) {
+    let last = line_len - 1;
+    let divisor = (2 * radius + 1) as u32;
+    for line in 0..line_count {
+        let start = line * line_stride;
+        let index = |x| start + x * step;
+        let mut sum = [0u32; 3];
+        for tap in 0..=radius {
+            let at = index(tap.min(last));
+            for c in 0..3 {
+                sum[c] += u32::from(src[at + c]);
             }
-            let out_idx = row_offset + x * 3;
-            horiz[out_idx] = acc_r.round().clamp(0.0, 255.0) as u8;
-            horiz[out_idx + 1] = acc_g.round().clamp(0.0, 255.0) as u8;
-            horiz[out_idx + 2] = acc_b.round().clamp(0.0, 255.0) as u8;
         }
-    }
-
-    // Vertical pass
-    let dst = img.as_mut();
-    let stride = w * 3;
-    for y in 0..h {
-        let row_offset = y * stride;
-        for x in 0..w {
-            let col_offset = x * 3;
-            let mut acc_r = 0.0_f32;
-            let mut acc_g = 0.0_f32;
-            let mut acc_b = 0.0_f32;
-            for (k_idx, &kw) in kernel.iter().enumerate() {
-                let tap_y = ((y as isize) + (k_idx as isize) - r_isize).clamp(0, max_y) as usize;
-                let idx = tap_y * stride + col_offset;
-                acc_r += f32::from(horiz[idx]) * kw;
-                acc_g += f32::from(horiz[idx + 1]) * kw;
-                acc_b += f32::from(horiz[idx + 2]) * kw;
+        for c in 0..3 {
+            sum[c] += u32::from(src[start + c]) * radius as u32;
+        }
+        for x in 0..line_len {
+            let out = index(x);
+            let added = index((x + radius + 1).min(last));
+            let removed = index(x.saturating_sub(radius));
+            for c in 0..3 {
+                dst[out + c] = ((sum[c] + divisor / 2) / divisor) as u8;
+                sum[c] = sum[c] + u32::from(src[added + c]) - u32::from(src[removed + c]);
             }
-            let out_idx = row_offset + col_offset;
-            dst[out_idx] = acc_r.round().clamp(0.0, 255.0) as u8;
-            dst[out_idx + 1] = acc_g.round().clamp(0.0, 255.0) as u8;
-            dst[out_idx + 2] = acc_b.round().clamp(0.0, 255.0) as u8;
         }
     }
 }
@@ -911,6 +955,21 @@ mod tests {
             map_wallpaper_style(Some("10"), Some("1")),
             WallpaperStyle::Tile
         );
+    }
+
+    #[test]
+    fn three_box_passes_spread_an_impulse_symmetrically() {
+        let mut img = RgbImage::new(9, 1);
+        img.put_pixel(4, 0, Rgb([255, 0, 0]));
+        box_gaussian_blur_rgb(&mut img, 1.5);
+        let red: Vec<_> = img.pixels().map(|p| p[0]).collect();
+        assert_eq!(red, [0, 9, 28, 57, 66, 57, 28, 9, 0]);
+        assert!(img.pixels().all(|p| p[1] == 0 && p[2] == 0));
+
+        let color = Rgb([17, 94, 203]);
+        let mut tiny = RgbImage::from_pixel(1, 2, color);
+        box_gaussian_blur_rgb(&mut tiny, 50.0);
+        assert!(tiny.pixels().all(|p| *p == color));
     }
 
     #[test]

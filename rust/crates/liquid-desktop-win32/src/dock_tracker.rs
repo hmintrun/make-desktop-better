@@ -18,11 +18,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, HANDLE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM,
+    CloseHandle, BOOL, FILETIME, HANDLE, HWND, LPARAM, LRESULT, RECT, TRUE, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
@@ -40,8 +40,9 @@ use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentThreadId, GetProcessTimes, OpenProcess,
+    QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
@@ -76,6 +77,8 @@ const DEBOUNCE_MS: u32 = 30;
 const RECONCILE_MS: u32 = 5000;
 const MAX_ICON_CACHE_ENTRIES: usize = 512;
 const MAX_UWP_PID_CACHE_ENTRIES: usize = 256;
+const MAX_PROCESS_CACHE_ENTRIES: usize = 128;
+const PINNED_SCAN_INTERVAL: Duration = Duration::from_secs(15);
 
 const WM_DOCK_CONFIG_CHANGED: u32 = WM_APP + 1;
 const WM_DOCK_FORCE_SNAPSHOT: u32 = WM_APP + 2;
@@ -284,9 +287,31 @@ pub fn encode_bgra_to_png_data_url(
     ))
 }
 
+#[derive(Default)]
 struct PinnedCache {
+    last_scan: Option<Instant>,
     last_dir_sig: String,
-    items: Vec<DockPinnedItem>,
+    items: Arc<Vec<DockPinnedItem>>,
+}
+
+struct CachedProcess {
+    handle: isize,
+    creation_filetime: u64,
+    exe_path: String,
+    process_name: String,
+}
+
+impl CachedProcess {
+    fn is_alive(&self) -> bool {
+        // SAFETY: This handle is opened with SYNCHRONIZE and owned by this cache entry.
+        (unsafe { WaitForSingleObject(HANDLE(self.handle as *mut c_void), 0) }) == WAIT_TIMEOUT
+    }
+}
+
+impl Drop for CachedProcess {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(HANDLE(self.handle as *mut c_void)) };
+    }
 }
 
 #[derive(Default)]
@@ -331,7 +356,8 @@ struct TrackerShared {
     pump_thread_id: AtomicU32,
     pump_thread: Mutex<Option<JoinHandle<()>>>,
     icon_cache: Mutex<LruCache<String, Option<String>>>,
-    uwp_pid_cache: Mutex<HashMap<isize, u32>>,
+    uwp_pid_cache: Mutex<HashMap<isize, (u32, u64)>>,
+    process_cache: Mutex<LruCache<u32, CachedProcess>>,
     pinned_cache: Mutex<PinnedCache>,
     attention: Mutex<WindowAttention>,
     last_emitted_sig: Mutex<String>,
@@ -483,10 +509,10 @@ impl DockAppTracker {
                 pump_thread: Mutex::new(None),
                 icon_cache: Mutex::new(LruCache::new(cap)),
                 uwp_pid_cache: Mutex::new(HashMap::new()),
-                pinned_cache: Mutex::new(PinnedCache {
-                    last_dir_sig: String::new(),
-                    items: Vec::new(),
-                }),
+                process_cache: Mutex::new(LruCache::new(
+                    NonZeroUsize::new(MAX_PROCESS_CACHE_ENTRIES).unwrap(),
+                )),
+                pinned_cache: Mutex::new(PinnedCache::default()),
                 attention: Mutex::new(WindowAttention::default()),
                 last_emitted_sig: Mutex::new(String::new()),
             }),
@@ -538,8 +564,8 @@ impl DockAppTracker {
 
     /// Synchronously collects a complete [`DockAppsSnapshot`] (pinned `.lnk` + running windows).
     pub fn get_snapshot(&self) -> DockAppsSnapshot {
-        let (snap, _) = collect_snapshot_internal(&self.shared);
-        snap
+        let (pinned, running) = collect_snapshot_inputs(&self.shared);
+        build_snapshot(&self.shared, &pinned, running)
     }
 
     /// Dispatches a high-level [`DockAction`] payload.
@@ -1081,7 +1107,8 @@ fn emit_snapshot_if_needed(shared: &Arc<TrackerShared>, force_emit: bool) {
     if shared.disposed.load(Ordering::Acquire) {
         return;
     }
-    let (snap, sig) = collect_snapshot_internal(shared);
+    let (pinned, running) = collect_snapshot_inputs(shared);
+    let sig = snapshot_signature(&pinned, &running);
     let should_emit = {
         let mut last = match shared.last_emitted_sig.lock() {
             Ok(g) => g,
@@ -1095,11 +1122,13 @@ fn emit_snapshot_if_needed(shared: &Arc<TrackerShared>, force_emit: bool) {
         }
     };
     if should_emit {
-        (shared.callback)(snap);
+        (shared.callback)(build_snapshot(shared, &pinned, running));
     }
 }
 
-fn collect_snapshot_internal(shared: &Arc<TrackerShared>) -> (DockAppsSnapshot, String) {
+fn collect_snapshot_inputs(
+    shared: &Arc<TrackerShared>,
+) -> (Arc<Vec<DockPinnedItem>>, Vec<DockRunningWindow>) {
     let pinned = scan_pinned_shortcuts(shared);
     let mut running = scan_running_windows(shared);
     shared
@@ -1107,10 +1136,35 @@ fn collect_snapshot_internal(shared: &Arc<TrackerShared>) -> (DockAppsSnapshot, 
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .apply_to(&mut running);
+    (pinned, running)
+}
 
+fn build_snapshot(
+    shared: &Arc<TrackerShared>,
+    pinned: &[DockPinnedItem],
+    mut running: Vec<DockRunningWindow>,
+) -> DockAppsSnapshot {
+    for window in &mut running {
+        let raw = window.hwnd.parse::<isize>().unwrap_or(0);
+        let hwnd = HWND(raw as *mut c_void);
+        let exe = &window.exe_path;
+        let icon_key = if exe.is_empty() {
+            format!("hwnd:{raw}")
+        } else {
+            exe.to_lowercase()
+        };
+        window.icon_data_url = get_or_extract_icon(shared, &icon_key, exe, 0, "", exe, hwnd);
+    }
+    DockAppsSnapshot {
+        pinned: pinned.to_vec(),
+        running,
+    }
+}
+
+fn snapshot_signature(pinned: &[DockPinnedItem], running: &[DockRunningWindow]) -> String {
     let mut sig = String::with_capacity(1024);
     sig.push_str("P:");
-    for item in &pinned {
+    for item in pinned {
         sig.push_str(&item.id);
         sig.push('|');
         sig.push_str(&item.name);
@@ -1123,7 +1177,7 @@ fn collect_snapshot_internal(shared: &Arc<TrackerShared>) -> (DockAppsSnapshot, 
         sig.push(';');
     }
     sig.push_str("R:");
-    for win in &running {
+    for win in running {
         sig.push_str(&win.hwnd);
         sig.push('|');
         sig.push_str(&win.pid.to_string());
@@ -1142,10 +1196,68 @@ fn collect_snapshot_internal(shared: &Arc<TrackerShared>) -> (DockAppsSnapshot, 
         sig.push(';');
     }
 
-    (DockAppsSnapshot { pinned, running }, sig)
+    sig
 }
 
-fn scan_pinned_shortcuts(shared: &Arc<TrackerShared>) -> Vec<DockPinnedItem> {
+fn scan_pinned_shortcuts(shared: &Arc<TrackerShared>) -> Arc<Vec<DockPinnedItem>> {
+    {
+        let mut cache = shared
+            .pinned_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache
+            .last_scan
+            .is_some_and(|last| last.elapsed() < PINNED_SCAN_INTERVAL)
+        {
+            return Arc::clone(&cache.items);
+        }
+        cache.last_scan = Some(Instant::now());
+    }
+    let files = list_pinned_shortcuts();
+    let mut dir_sig = String::with_capacity(512);
+    for path in &files {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            let mtime = fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0u128, |d| d.as_nanos());
+            dir_sig.push_str(name);
+            dir_sig.push('|');
+            dir_sig.push_str(&mtime.to_string());
+            dir_sig.push(';');
+        }
+    }
+
+    {
+        let cache = match shared.pinned_cache.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if cache.last_dir_sig == dir_sig {
+            return Arc::clone(&cache.items);
+        }
+    }
+
+    let _com = ComStaGuard::enter();
+    let mut items = Vec::with_capacity(files.len());
+    for lnk_path in &files {
+        if let Some(parsed) = parse_shortcut_file(shared, lnk_path) {
+            items.push(parsed);
+        }
+    }
+
+    let items = Arc::new(items);
+    let mut cache = shared
+        .pinned_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.last_dir_sig = dir_sig;
+    cache.items = Arc::clone(&items);
+    items
+}
+
+fn list_pinned_shortcuts() -> Vec<PathBuf> {
     let Ok(app_data) = std::env::var("APPDATA") else {
         return Vec::new();
     };
@@ -1180,49 +1292,7 @@ fn scan_pinned_shortcuts(shared: &Arc<TrackerShared>) -> Vec<DockPinnedItem> {
 
     files.sort_by_key(|p| p.to_string_lossy().to_lowercase());
 
-    let mut dir_sig = String::with_capacity(512);
-    for path in &files {
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            let mtime = fs::metadata(path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0u128, |d| d.as_nanos());
-            dir_sig.push_str(name);
-            dir_sig.push('|');
-            dir_sig.push_str(&mtime.to_string());
-            dir_sig.push(';');
-        }
-    }
-
-    {
-        let cache = match shared.pinned_cache.lock() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
-        };
-        if cache.last_dir_sig == dir_sig && !dir_sig.is_empty() {
-            return cache.items.clone();
-        }
-    }
-
-    let _com = ComStaGuard::enter();
-    let mut items = Vec::with_capacity(files.len());
-    for lnk_path in &files {
-        if let Some(parsed) = parse_shortcut_file(shared, lnk_path) {
-            items.push(parsed);
-        }
-    }
-
-    {
-        let mut cache = match shared.pinned_cache.lock() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
-        };
-        cache.last_dir_sig = dir_sig;
-        cache.items = items.clone();
-    }
-
-    items
+    files
 }
 
 fn parse_shortcut_file(shared: &Arc<TrackerShared>, lnk_path: &Path) -> Option<DockPinnedItem> {
@@ -1412,21 +1482,20 @@ fn has_visible_owner(mut owner: HWND) -> bool {
 
 struct RunningScanState<'a> {
     shared: &'a Arc<TrackerShared>,
-    process_exe_map: HashMap<u32, String>,
+    process_exe_map: Option<HashMap<u32, String>>,
     fg_hwnd: HWND,
     own_pid: u32,
     windows: Vec<DockRunningWindow>,
 }
 
 fn scan_running_windows(shared: &Arc<TrackerShared>) -> Vec<DockRunningWindow> {
-    let process_exe_map = build_process_exe_map();
     // SAFETY: `GetForegroundWindow` is a side-effect-free Win32 query.
     let fg_hwnd = unsafe { GetForegroundWindow() };
     let own_pid = shared.pinner.as_ref().map_or(0, |p| p.own_pid());
 
     let mut state = RunningScanState {
         shared,
-        process_exe_map,
+        process_exe_map: None,
         fg_hwnd,
         own_pid,
         windows: Vec::with_capacity(24),
@@ -1550,34 +1619,29 @@ unsafe extern "system" fn enum_running_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
         if is_app_frame {
             if let Some(uwp_pid) = find_child_process_id(hwnd, pid) {
                 effective_pid = uwp_pid;
-                record_uwp_pid(state.shared, hwnd_raw, uwp_pid);
-            } else if let Some(cached) =
-                try_get_cached_uwp_pid(state.shared, hwnd_raw, &state.process_exe_map)
-            {
+            } else if let Some(cached) = try_get_cached_uwp_pid(state.shared, hwnd_raw) {
                 effective_pid = cached;
             }
         }
 
-        let snapshot_exe = state
-            .process_exe_map
-            .get(&effective_pid)
-            .map(String::as_str);
-
         let (exe_path, process_name) = if is_app_frame && effective_pid == pid {
             (String::new(), infer_uwp_process_name_from_title(&title))
+        } else if let Some((created, path, name)) =
+            cached_process_identity(state.shared, effective_pid)
+        {
+            if is_app_frame {
+                record_uwp_pid(state.shared, hwnd_raw, effective_pid, created);
+            }
+            (path, name)
         } else {
+            let snapshot = state
+                .process_exe_map
+                .get_or_insert_with(build_process_exe_map);
+            let snapshot_exe = snapshot.get(&effective_pid).map(String::as_str);
             let exe = query_process_exe_path(effective_pid, snapshot_exe);
             let name = derive_process_name(&exe, snapshot_exe);
             (exe, name)
         };
-
-        let icon_key = if !exe_path.is_empty() {
-            exe_path.to_lowercase()
-        } else {
-            format!("hwnd:{hwnd_raw}")
-        };
-        let icon_data_url =
-            get_or_extract_icon(state.shared, &icon_key, &exe_path, 0, "", &exe_path, hwnd);
 
         state.windows.push(DockRunningWindow {
             hwnd: hwnd_raw.to_string(),
@@ -1588,7 +1652,7 @@ unsafe extern "system" fn enum_running_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
             title,
             is_active: hwnd == state.fg_hwnd,
             is_minimized,
-            icon_data_url,
+            icon_data_url: None,
         });
     }
 
@@ -1631,7 +1695,7 @@ unsafe extern "system" fn enum_child_pid_proc(child_hwnd: HWND, lparam: LPARAM) 
     TRUE
 }
 
-fn record_uwp_pid(shared: &Arc<TrackerShared>, hwnd_raw: isize, uwp_pid: u32) {
+fn record_uwp_pid(shared: &Arc<TrackerShared>, hwnd_raw: isize, uwp_pid: u32, created: u64) {
     if hwnd_raw == 0 || uwp_pid == 0 {
         return;
     }
@@ -1642,47 +1706,101 @@ fn record_uwp_pid(shared: &Arc<TrackerShared>, hwnd_raw: isize, uwp_pid: u32) {
     if cache.len() >= MAX_UWP_PID_CACHE_ENTRIES {
         cache.clear();
     }
-    cache.insert(hwnd_raw, uwp_pid);
+    cache.insert(hwnd_raw, (uwp_pid, created));
 }
 
-fn try_get_cached_uwp_pid(
-    shared: &Arc<TrackerShared>,
-    hwnd_raw: isize,
-    process_exe_map: &HashMap<u32, String>,
-) -> Option<u32> {
-    let mut cache = match shared.uwp_pid_cache.lock() {
-        Ok(g) => g,
-        Err(e) => e.into_inner(),
-    };
-    if let Some(&cached) = cache.get(&hwnd_raw) {
-        if cached != 0 && (process_exe_map.is_empty() || process_exe_map.contains_key(&cached)) {
-            return Some(cached);
-        }
-        cache.remove(&hwnd_raw);
+fn try_get_cached_uwp_pid(shared: &Arc<TrackerShared>, hwnd_raw: isize) -> Option<u32> {
+    let mut uwp = shared
+        .uwp_pid_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let &(pid, created) = uwp.get(&hwnd_raw)?;
+    let mut cache = shared
+        .process_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache
+        .get(&pid)
+        .is_some_and(|entry| entry.creation_filetime == created && entry.is_alive())
+    {
+        Some(pid)
+    } else {
+        uwp.remove(&hwnd_raw);
+        None
     }
-    None
+}
+
+fn cached_process_identity(shared: &TrackerShared, pid: u32) -> Option<(u64, String, String)> {
+    let mut cache = shared
+        .process_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = cache.get(&pid).filter(|entry| entry.is_alive()) {
+        return Some((
+            entry.creation_filetime,
+            entry.exe_path.clone(),
+            entry.process_name.clone(),
+        ));
+    }
+    cache.pop(&pid);
+
+    // SAFETY: Read-only process queries. The entry owns its process handle.
+    let entry = unsafe {
+        let process = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )
+        .ok()?;
+        let mut entry = CachedProcess {
+            handle: process.0 as isize,
+            creation_filetime: 0,
+            exe_path: String::new(),
+            process_name: String::new(),
+        };
+        let mut created = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        GetProcessTimes(process, &mut created, &mut exit, &mut kernel, &mut user).ok()?;
+        entry.creation_filetime =
+            (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        entry.exe_path = read_process_path(process)?;
+        entry.process_name = derive_process_name(&entry.exe_path, None);
+        entry
+    };
+    let result = (
+        entry.creation_filetime,
+        entry.exe_path.clone(),
+        entry.process_name.clone(),
+    );
+    cache.put(pid, entry);
+    Some(result)
+}
+
+fn read_process_path(handle: HANDLE) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut size = buf.len() as u32;
+    // SAFETY: The caller owns an open process handle and the buffer is writable for size units.
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+    }
+    .ok()?;
+    (size > 0).then(|| String::from_utf16_lossy(&buf[..(size as usize).min(buf.len())]))
 }
 
 pub(crate) fn query_process_exe_path(pid: u32, snapshot_exe_file: Option<&str>) -> String {
-    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` is read-only and handle
-    // is closed immediately before returning.
-    unsafe {
-        if let Ok(h_proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-            if !h_proc.is_invalid() {
-                let mut buf = [0u16; 1024];
-                let mut size = buf.len() as u32;
-                let ok = QueryFullProcessImageNameW(
-                    h_proc,
-                    PROCESS_NAME_WIN32,
-                    windows::core::PWSTR(buf.as_mut_ptr()),
-                    &mut size,
-                )
-                .is_ok();
-                let _ = CloseHandle(h_proc);
-                if ok && size > 0 {
-                    return String::from_utf16_lossy(&buf[..(size as usize).min(buf.len())]);
-                }
-            }
+    // SAFETY: The process handle is closed after the read-only path query.
+    if let Ok(process) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        let path = read_process_path(process);
+        let _ = unsafe { CloseHandle(process) };
+        if let Some(path) = path {
+            return path;
         }
     }
 

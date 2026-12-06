@@ -213,7 +213,9 @@ impl EcoManager {
     }
 
     pub fn is_audio_allowed(&self, island_active_for_music: bool) -> bool {
-        if !self.runtime.studio_enabled {
+        if !self.runtime.studio_enabled
+            || self.runtime.effective_performance_mode == PerformanceMode::UltraLight
+        {
             return false;
         }
         if self.runtime.frozen && !island_active_for_music {
@@ -372,8 +374,9 @@ mod tests {
         );
         assert_eq!(snap.reason, "battery-low");
         assert_eq!(snap.telemetry_interval_ms, 4_000);
+        assert!(!mgr.is_audio_allowed(true));
 
-        // Occluded freezes desktop while allowing island music audio
+        // Occlusion freezes the desktop and retains the Ultra-Light audio gate
         let snap = mgr
             .update_workspace_visibility(WorkspaceVisibilitySignals {
                 desktop_occluded: true,
@@ -385,7 +388,7 @@ mod tests {
         assert_eq!(snap.reason, "occluded");
         assert_eq!(snap.telemetry_interval_ms, 10_000);
         assert!(!mgr.is_audio_allowed(false));
-        assert!(mgr.is_audio_allowed(true));
+        assert!(!mgr.is_audio_allowed(true));
 
         // Fullscreen takes precedence over occlusion
         let snap = mgr
@@ -406,6 +409,25 @@ mod tests {
         assert!(snap.telemetry_paused);
         assert_eq!(snap.reason, "studio-disabled");
         assert!(!mgr.is_audio_allowed(true));
+    }
+
+    #[test]
+    fn ultra_light_disables_audio_even_when_music_is_active() {
+        let mut config = sample_eco();
+        config.performance_mode = PerformanceMode::UltraLight;
+        let mut mgr = EcoManager::new(config.clone());
+        assert!(!mgr.is_audio_allowed(true));
+
+        config.performance_mode = PerformanceMode::Balanced;
+        mgr.set_eco_config(config);
+        assert!(mgr.is_audio_allowed(true));
+        mgr.update_workspace_visibility(WorkspaceVisibilitySignals {
+            desktop_occluded: true,
+            fullscreen_active: false,
+            dock_obstructed: true,
+        });
+        assert!(!mgr.is_audio_allowed(false));
+        assert!(mgr.is_audio_allowed(true));
     }
 
     #[test]

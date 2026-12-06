@@ -16,6 +16,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 pub const WIDGET_IDS: [WidgetId; 5] = [
     WidgetId::Spotify,
@@ -1410,6 +1411,8 @@ pub struct ConfigStore {
     pomodoro_path: PathBuf,
     config: AppConfig,
     pomodoro: PomodoroState,
+    last_pomodoro_write: Option<Instant>,
+    persisted_pomodoro: Option<PomodoroState>,
 }
 
 impl Default for ConfigStore {
@@ -1450,6 +1453,8 @@ impl ConfigStore {
             config_path,
             pomodoro_path,
             config: create_default_config(),
+            last_pomodoro_write: None,
+            persisted_pomodoro: None,
             pomodoro: create_initial_pomodoro_state(&PomodoroDurations {
                 focus_min: 25.0,
                 short_break_min: 5.0,
@@ -1671,10 +1676,36 @@ impl ConfigStore {
             completed_today,
             ..next
         };
-        if let Err(error) = write_json_atomic(&self.pomodoro_path, &self.pomodoro) {
-            eprintln!("Could not save Pomodoro state: {error}");
+        let state = &self.pomodoro;
+        let important_change = self.persisted_pomodoro.as_ref().is_none_or(|saved| {
+            state.phase != saved.phase
+                || state.running != saved.running
+                || state.completed_today != saved.completed_today
+                || state.completed_date != saved.completed_date
+                || state.total_sec != saved.total_sec
+                || state.active_task_id != saved.active_task_id
+        });
+        if important_change
+            || self
+                .last_pomodoro_write
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
+        {
+            self.flush_pomodoro();
         }
         self.pomodoro.clone()
+    }
+
+    pub fn flush_pomodoro(&mut self) {
+        if self.persisted_pomodoro.as_ref() == Some(&self.pomodoro) {
+            return;
+        }
+        match write_json_atomic(&self.pomodoro_path, &self.pomodoro) {
+            Ok(()) => {
+                self.persisted_pomodoro = Some(self.pomodoro.clone());
+                self.last_pomodoro_write = Some(Instant::now());
+            }
+            Err(error) => eprintln!("Could not save Pomodoro state: {error}"),
+        }
     }
 
     pub fn ensure_display_layout(&mut self, display_key: &str, work_area: Size) -> AppConfig {
@@ -2027,6 +2058,42 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::TempDir;
+
+    #[test]
+    fn pomodoro_ticks_persist_on_interval_and_flush() {
+        let tmp = TempDir::new().unwrap();
+        let mut store =
+            ConfigStore::with_legacy_dir(tmp.path().to_path_buf(), tmp.path().join("legacy"));
+        let read_disk = |store: &ConfigStore| -> PomodoroState {
+            serde_json::from_slice(&fs::read(store.pomodoro_path()).unwrap()).unwrap()
+        };
+
+        let mut initial = store.get_pomodoro();
+        initial.running = true;
+        store.save_pomodoro(initial.clone());
+        assert_eq!(read_disk(&store), initial);
+
+        let mut tick = initial.clone();
+        tick.remaining_sec -= 1;
+        store.save_pomodoro(tick.clone());
+        assert_eq!(store.get_pomodoro(), tick);
+        assert_eq!(read_disk(&store), initial);
+
+        store.last_pomodoro_write = Some(Instant::now() - Duration::from_secs(61));
+        tick.remaining_sec -= 1;
+        store.save_pomodoro(tick.clone());
+        assert_eq!(read_disk(&store), tick);
+
+        tick.remaining_sec -= 1;
+        store.save_pomodoro(tick.clone());
+        assert_ne!(read_disk(&store), tick);
+        store.flush_pomodoro();
+        assert_eq!(read_disk(&store), tick);
+
+        tick.running = false;
+        store.save_pomodoro(tick.clone());
+        assert_eq!(read_disk(&store), tick);
+    }
 
     #[test]
     fn countdown_uses_local_calendar_days_across_leap_day() {

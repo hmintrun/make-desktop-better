@@ -229,22 +229,41 @@ impl AudioVisualizer {
     }
 
     pub fn set_streaming_enabled(&mut self, enabled: bool) -> Option<AudioSpectrumState> {
-        let was_enabled = self.streaming_enabled;
+        if enabled == self.streaming_enabled {
+            return None;
+        }
         self.streaming_enabled = enabled;
+        self.silent_streak = 0;
+        self.ring_buffer.fill(0.0);
+        self.ring_write_pos = 0;
         if enabled {
-            self.silent_streak = 0;
-            if !was_enabled {
-                self.drain_capture_packets();
+            #[cfg(windows)]
+            {
+                self.loopback_active = self
+                    .wasapi
+                    .as_ref()
+                    .and_then(|w| w.audio_client.as_ref())
+                    .is_some_and(|client| unsafe { client.Start() }.is_ok());
+                if !self.loopback_active {
+                    self.init_devices(true);
+                }
             }
             None
         } else {
-            self.smoothed_bands = [0.0; AUDIO_BAND_COUNT];
+            #[cfg(windows)]
+            if let Some(client) = self.wasapi.as_ref().and_then(|w| w.audio_client.as_ref()) {
+                if unsafe { client.Stop() }.is_ok() {
+                    let _ = unsafe { client.Reset() };
+                } else {
+                    self.init_devices(true);
+                }
+            }
+            self.loopback_active = false;
+            self.smoothed_bands.fill(0.0);
             self.smoothed_peak_l = 0.0;
             self.smoothed_peak_r = 0.0;
-            self.silent_streak = 0;
-            self.drain_capture_packets();
 
-            let (payload, vol, muted, _max_band) = self.build_current_payload();
+            let (payload, vol, muted) = self.build_current_payload();
             self.last_emitted_vol = vol;
             self.last_emitted_muted = muted;
             self.has_emitted_audio = true;
@@ -290,7 +309,7 @@ impl AudioVisualizer {
             let _ = (level, mute);
         }
 
-        let (payload, vol, muted, _max_band) = self.build_current_payload();
+        let (payload, vol, muted) = self.build_current_payload();
         self.last_emitted_vol = vol;
         self.last_emitted_muted = muted;
         self.has_emitted_audio = true;
@@ -459,14 +478,14 @@ impl AudioVisualizer {
         };
 
         // SAFETY: `audio_client` is initialized and ready to start capturing.
-        if unsafe { audio_client.Start() }.is_err() {
+        if self.streaming_enabled && unsafe { audio_client.Start() }.is_err() {
             return false;
         }
 
         objects.audio_client = Some(audio_client);
         objects.capture_client = Some(capture_client);
         objects.audio_event = audio_event;
-        self.loopback_active = true;
+        self.loopback_active = self.streaming_enabled;
         self.event_driven = use_event;
         true
     }
@@ -482,42 +501,6 @@ impl AudioVisualizer {
         self.wasapi = None;
         self.loopback_active = false;
         self.event_driven = false;
-    }
-
-    fn drain_capture_packets(&mut self) {
-        #[cfg(windows)]
-        {
-            if !self.loopback_active {
-                return;
-            }
-            let Some(capture_client) = self.wasapi.as_ref().and_then(|w| w.capture_client.as_ref())
-            else {
-                return;
-            };
-
-            loop {
-                // SAFETY: `capture_client` is a valid `IAudioCaptureClient`.
-                let Ok(packet_size) = (unsafe { capture_client.GetNextPacketSize() }) else {
-                    break;
-                };
-                if packet_size == 0 {
-                    break;
-                }
-                let mut data_ptr = std::ptr::null_mut();
-                let mut frames = 0u32;
-                let mut flags = 0u32;
-                // SAFETY: Out-pointers are valid and `ReleaseBuffer` is called immediately after.
-                if unsafe {
-                    capture_client.GetBuffer(&mut data_ptr, &mut frames, &mut flags, None, None)
-                }
-                .is_err()
-                {
-                    break;
-                }
-                // SAFETY: Releases the exact `frames` returned by `GetBuffer`.
-                let _ = unsafe { capture_client.ReleaseBuffer(frames) };
-            }
-        }
     }
 
     /// Consumes all queued WASAPI loopback packets into the ring buffer without running FFT yet.
@@ -603,7 +586,9 @@ impl AudioVisualizer {
                         let _ = unsafe { capture_client.ReleaseBuffer(frames) };
                     }
                 }
-            } else if self.last_reinit_attempt.elapsed() > Duration::from_secs(5) {
+            } else if self.streaming_enabled
+                && self.last_reinit_attempt.elapsed() > Duration::from_secs(5)
+            {
                 need_reinit = true;
             }
 
@@ -632,14 +617,23 @@ impl AudioVisualizer {
         }
 
         if self.loopback_active {
-            if !got_loopback_audio {
-                // Loopback delivers no packets while output is completely idle; decay ring gently
-                for _ in 0..64 {
-                    self.ring_buffer[self.ring_write_pos] = 0.0;
-                    self.ring_write_pos = (self.ring_write_pos + 1) % AUDIO_FFT_SIZE;
+            if got_loopback_audio && frame_peak_l.max(frame_peak_r) >= SILENCE_THRESHOLD / 4.0 {
+                self.compute_fft_bands();
+            } else {
+                // Decay the last visible spectrum without transforming silent samples.
+                for band in &mut self.smoothed_bands {
+                    *band = smooth(*band, 0.0, 0.55, 0.25);
+                }
+                if self.is_silence_gated() {
+                    self.ring_buffer.fill(0.0);
+                    self.ring_write_pos = 0;
+                } else {
+                    for _ in 0..64 {
+                        self.ring_buffer[self.ring_write_pos] = 0.0;
+                        self.ring_write_pos = (self.ring_write_pos + 1) % AUDIO_FFT_SIZE;
+                    }
                 }
             }
-            self.compute_fft_bands();
             self.smoothed_peak_l = smooth(self.smoothed_peak_l, frame_peak_l, 0.55, 0.25);
             self.smoothed_peak_r = smooth(self.smoothed_peak_r, frame_peak_r, 0.55, 0.25);
         } else {
@@ -763,19 +757,22 @@ impl AudioVisualizer {
         (0.5, false)
     }
 
-    fn build_current_payload(&self) -> (AudioSpectrumState, f32, bool, f64) {
+    fn build_current_payload(&self) -> (AudioSpectrumState, f32, bool) {
         let (vol, muted) = self.read_volume_and_mute();
-        let mut max_band = 0.0f64;
-        let mut bands = Vec::with_capacity(AUDIO_BAND_COUNT);
-        for &b in &self.smoothed_bands {
-            if b > max_band {
-                max_band = b;
-            }
-            bands.push(safe_round(clamp_finite(b, 0.0, 1.0), 3));
-        }
+        (
+            self.build_current_payload_with_volume(vol, muted),
+            vol,
+            muted,
+        )
+    }
 
-        let payload = AudioSpectrumState {
-            bands,
+    fn build_current_payload_with_volume(&self, vol: f32, muted: bool) -> AudioSpectrumState {
+        AudioSpectrumState {
+            bands: self
+                .smoothed_bands
+                .iter()
+                .map(|&band| safe_round(clamp_finite(band, 0.0, 1.0), 3))
+                .collect(),
             peak_l: safe_round(clamp_finite(self.smoothed_peak_l, 0.0, 1.0), 3),
             peak_r: safe_round(clamp_finite(self.smoothed_peak_r, 0.0, 1.0), 3),
             volume: safe_round(clamp_finite(f64::from(vol), 0.0, 1.0), 3),
@@ -785,16 +782,18 @@ impl AudioVisualizer {
             } else {
                 AudioCaptureMode::Peak
             },
-        };
-        (payload, vol, muted, max_band)
+        }
     }
 
     /// Evaluates the silence gate and returns `Some(AudioSpectrumState)` if a frame should be emitted.
     fn next_emittable_frame(&mut self) -> Option<AudioSpectrumState> {
-        let (mut payload, vol, muted, max_band) = self.build_current_payload();
+        let (vol, muted) = self.read_volume_and_mute();
         let is_silent = self.smoothed_peak_l < SILENCE_THRESHOLD
             && self.smoothed_peak_r < SILENCE_THRESHOLD
-            && max_band < SILENCE_THRESHOLD;
+            && self
+                .smoothed_bands
+                .iter()
+                .all(|&band| band < SILENCE_THRESHOLD);
         let vol_changed = !self.has_emitted_audio
             || (vol - self.last_emitted_vol).abs() > 0.001
             || muted != self.last_emitted_muted;
@@ -804,9 +803,6 @@ impl AudioVisualizer {
             if !vol_changed && self.silent_streak > SILENCE_FRAME_LIMIT {
                 return None;
             }
-            payload.bands = vec![0.0; AUDIO_BAND_COUNT];
-            payload.peak_l = 0.0;
-            payload.peak_r = 0.0;
         } else {
             self.silent_streak = 0;
         }
@@ -814,6 +810,12 @@ impl AudioVisualizer {
         self.last_emitted_vol = vol;
         self.last_emitted_muted = muted;
         self.has_emitted_audio = true;
+        let mut payload = self.build_current_payload_with_volume(vol, muted);
+        if is_silent {
+            payload.bands.fill(0.0);
+            payload.peak_l = 0.0;
+            payload.peak_r = 0.0;
+        }
         Some(payload)
     }
 
@@ -1038,7 +1040,7 @@ pub struct AudioService {
     tx: Mutex<Option<mpsc::Sender<AudioCommand>>>,
     #[cfg(windows)]
     wake_event: Option<std::sync::Arc<Win32EventHandle>>,
-    worker: Option<JoinHandle<()>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl AudioService {
@@ -1058,7 +1060,7 @@ impl AudioService {
                 let mut vis = AudioVisualizer::new();
                 vis.initialize_sync();
 
-                let (init_payload, init_vol, init_muted, _) = vis.build_current_payload();
+                let (init_payload, init_vol, init_muted) = vis.build_current_payload();
                 vis.last_emitted_vol = init_vol;
                 vis.last_emitted_muted = init_muted;
                 vis.has_emitted_audio = true;
@@ -1142,15 +1144,18 @@ impl AudioService {
                     // Active streaming: wait on WASAPI event (if event-driven) + wake event.
                     #[cfg(windows)]
                     {
-                        let wait_ms: u32 = if vis.is_silence_gated() {
-                            250
+                        let silence_gated = vis.is_silence_gated();
+                        let wait_ms: u32 = if silence_gated {
+                            200
                         } else {
                             let rem = cadence.saturating_sub(last_frame.elapsed());
                             (rem.as_millis() as u32).clamp(1, FRAME_CADENCE_MS as u32)
                         };
 
                         match (&worker_wake, vis.audio_event_handle()) {
-                            (Some(wake), Some(audio_evt)) if vis.event_driven => {
+                            (Some(wake), Some(audio_evt))
+                                if vis.event_driven && vis.loopback_active && !silence_gated =>
+                            {
                                 let handles = [wake.raw(), audio_evt];
                                 // SAFETY: Both handles in `handles` are valid Win32 event handles
                                 // for the duration of `WaitForMultipleObjects`.
@@ -1218,7 +1223,7 @@ impl AudioService {
             tx: Mutex::new(Some(tx)),
             #[cfg(windows)]
             wake_event,
-            worker,
+            worker: Mutex::new(worker),
         }
     }
 
@@ -1262,15 +1267,22 @@ impl AudioService {
         if let Ok(mut guard) = self.tx.lock() {
             let _ = guard.take();
         }
+        let worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(worker) = worker {
+            if worker.thread().id() != thread::current().id() {
+                let _ = worker.join();
+            }
+        }
     }
 }
 
 impl Drop for AudioService {
     fn drop(&mut self) {
         self.shutdown();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
     }
 }
 
