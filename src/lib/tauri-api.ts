@@ -314,7 +314,7 @@ export function createTauriLiquidAPI(): LiquidAPI {
 
 /**
  * Synchronously attaches the Tauri v2 `LiquidAPI` bridge to `window.liquidAPI` when running inside
- * a Tauri v2 WebView (`__TAURI_INTERNALS__` present and Electron `preload` has not set `liquidAPI`).
+ * a Tauri v2 WebView (`__TAURI_INTERNALS__` present and `window.liquidAPI` not yet initialized).
  */
 export function initTauriLiquidAPI(): boolean {
   if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window && !window.liquidAPI) {
