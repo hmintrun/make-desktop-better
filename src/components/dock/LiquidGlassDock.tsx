@@ -2222,7 +2222,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
         )}
       </AnimatePresence>
 
-      <div className="liquid-dock-frame">
+      <div data-dock-frame="true" className="liquid-dock-frame">
         <AnimatePresence onExitComplete={onOverlayLayoutChange}>
           {popoverOpen && !isTucked && (
             <div
@@ -2264,6 +2264,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
         </AnimatePresence>
 
         <motion.div
+          data-dock-shell="true"
           initial={false}
           animate={
             isTucked
@@ -2275,6 +2276,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
               ? { duration: 0.16, ease: 'easeOut' }
               : { type: 'spring', stiffness: 380, damping: 32, mass: 0.8 }
           }
+          onAnimationComplete={onOverlayLayoutChange}
           onPointerEnter={handleDockPointerEnter}
           onPointerLeave={handleDockPointerLeave}
           onPointerMove={handleDockPointerMove}

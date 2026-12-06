@@ -520,7 +520,15 @@ export function DockView({ previewMode = false }: DockViewProps) {
       api.onConfig((next) => setConfig(next)),
       api.onDisplays((payload) => setActiveDisplay(payload.activeDisplay)),
       api.onWallpaper((wp) => setWallpaper(wp)),
-      api.onRuntime((nextRuntime) => setRuntime(nextRuntime)),
+      api.onRuntime((nextRuntime) => {
+        if (nextRuntime.dockPeeked) {
+          lastInteractiveRef.current = true;
+          api.setIgnoreMouse('dock', false);
+        } else if (nextRuntime.dockObstructed && configRef.current.dock.mode === 'smart') {
+          lastInteractiveRef.current = false;
+        }
+        setRuntime(nextRuntime);
+      }),
       api.onDockApps((snapshot) => setDockApps(snapshot)),
       ...(api.onTrayIcons ? [api.onTrayIcons((items) => setTrayIcons(items))] : []),
       api.onTelemetry((data) =>
@@ -1013,11 +1021,33 @@ export function DockView({ previewMode = false }: DockViewProps) {
       const root = dockRootRef.current;
       const rects: InteractiveRect[] = [];
 
+      const frameEl = root?.querySelector<HTMLElement>('[data-dock-frame="true"]');
+      const shellEl = root?.querySelector<HTMLElement>('[data-dock-shell="true"]');
       const barEl = root?.querySelector<HTMLElement>('.liquid-dock-capsule');
+      const frameRect = frameEl?.getBoundingClientRect();
+      const shellOffsetH = shellEl?.offsetHeight ?? 0;
       const barRect = barEl?.getBoundingClientRect();
-      if (barRect && barRect.width > 0 && barRect.height > 0) {
+
+      if (frameRect && frameRect.width > 0 && frameRect.height > 0 && shellOffsetH > 0) {
+        // Measure untransformed layout bounds so Framer Motion's tucked y=86 / scale=0.94 spring
+        // never shifts the reported hit-test rectangle below the Dock window.
         const padX = 6;
-        const padTop = 24; // Cosine magnification lift headroom
+        const padTop = 28; // Cosine magnification lift headroom
+        const padBottom = 6;
+        const marginBottom = 8;
+        const x = Math.max(0, Math.round(frameRect.left - padX));
+        const y = Math.max(0, Math.round(frameRect.bottom - marginBottom - shellOffsetH - padTop));
+        const right = Math.round(frameRect.right + padX);
+        const bottom = Math.round(frameRect.bottom + padBottom);
+        rects.push({
+          x,
+          y,
+          width: Math.max(0, right - x),
+          height: Math.max(0, bottom - y),
+        });
+      } else if (barRect && barRect.width > 0 && barRect.height > 0) {
+        const padX = 6;
+        const padTop = 28;
         const padBottom = 6;
         const x = Math.max(0, Math.round(barRect.left - padX));
         const y = Math.max(0, Math.round(barRect.top - padTop));
@@ -1031,9 +1061,9 @@ export function DockView({ previewMode = false }: DockViewProps) {
         });
       } else {
         const vw = Math.max(1, Math.round(window.innerWidth || monitorSize.width || 1600));
-        const vh = Math.max(1, Math.round(window.innerHeight || 340));
+        const vh = Math.max(1, Math.round(window.innerHeight || 368));
         const estW = Math.min(vw - 24, 720);
-        const estH = Math.min(vh, 88);
+        const estH = Math.min(vh, 92);
         rects.push({
           x: Math.max(0, Math.round((vw - estW) / 2)),
           y: Math.max(0, vh - estH),
@@ -1083,6 +1113,14 @@ export function DockView({ previewMode = false }: DockViewProps) {
       const root = dockRootRef.current;
       if (!root) return;
       resizeObs.observe(root);
+      const frameEl = root.querySelector<HTMLElement>('[data-dock-frame="true"]');
+      if (frameEl) {
+        resizeObs.observe(frameEl);
+      }
+      const shellEl = root.querySelector<HTMLElement>('[data-dock-shell="true"]');
+      if (shellEl) {
+        resizeObs.observe(shellEl);
+      }
       const barEl = root.querySelector<HTMLElement>('.liquid-dock-capsule');
       if (barEl) {
         resizeObs.observe(barEl);

@@ -180,6 +180,26 @@ impl EdgePeekStateMachine {
         self.dock_leave_since = None;
     }
 
+    pub fn is_cursor_in_dock_peek_corridor(
+        cursor_dip_x: f64,
+        cursor_dip_y: f64,
+        work_area_dip: DisplayRect,
+    ) -> bool {
+        let wa_x = f64::from(work_area_dip.x);
+        let wa_y = f64::from(work_area_dip.y);
+        let wa_w = f64::from(work_area_dip.width);
+        let wa_h = f64::from(work_area_dip.height);
+        let bottom_edge = wa_y + wa_h;
+        let dock_w = (wa_w.round() - 24.0).clamp(360.0, DOCK_MAX_WIDTH);
+        let half_w = (dock_w / 2.0).max(180.0);
+        let center_x = wa_x + wa_w / 2.0;
+
+        cursor_dip_x >= center_x - half_w - 24.0
+            && cursor_dip_x <= center_x + half_w + 24.0
+            && cursor_dip_y >= bottom_edge - DOCK_PEEK_CORRIDOR_HEIGHT
+            && cursor_dip_y <= bottom_edge + 8.0
+    }
+
     pub fn tick(
         &mut self,
         cursor_dip_x: f64,
@@ -284,7 +304,7 @@ impl EdgePeekStateMachine {
                     let in_bottom_strip = cursor_dip_x >= center_x - half_w
                         && cursor_dip_x <= center_x + half_w
                         && cursor_dip_y >= bottom_edge - DOCK_EDGE_TRIGGER_BOTTOM_PX
-                        && cursor_dip_y <= bottom_edge + 2.0;
+                        && cursor_dip_y <= bottom_edge + 8.0;
 
                     if in_bottom_strip {
                         match self.dock_hover_since {
@@ -312,10 +332,11 @@ impl EdgePeekStateMachine {
                         self.dock_hover_since = None;
                     }
                 } else {
-                    let in_corridor = cursor_dip_x >= center_x - half_w - 24.0
-                        && cursor_dip_x <= center_x + half_w + 24.0
-                        && cursor_dip_y >= bottom_edge - DOCK_PEEK_CORRIDOR_HEIGHT
-                        && cursor_dip_y <= bottom_edge + 2.0;
+                    let in_corridor = Self::is_cursor_in_dock_peek_corridor(
+                        cursor_dip_x,
+                        cursor_dip_y,
+                        work_area_dip,
+                    );
 
                     if in_corridor {
                         self.dock_leave_since = None;
@@ -379,6 +400,18 @@ impl HitTestInner {
         }
     }
 
+    fn is_dock_peek_corridor_fallback(&self, px: i32, py: i32) -> bool {
+        if !self.edge.dock_peeked || !self.dock.rects.is_empty() || self.dock.non_interactive {
+            return false;
+        }
+        let Some(disp) = &self.active_display else {
+            return false;
+        };
+        let (dip_x, dip_y) = disp.physical_point_to_dip(px, py);
+        let wa_dip = disp.effective_work_area_dip(self.effective_auto_hide);
+        EdgePeekStateMachine::is_cursor_in_dock_peek_corridor(dip_x, dip_y, wa_dip)
+    }
+
     fn evaluate_tick(
         &mut self,
         cursor: Option<(i32, i32)>,
@@ -410,26 +443,39 @@ impl HitTestInner {
             return (updates, 0, transitions, wait);
         }
 
-        for slot in [&mut self.desktop, &mut self.island, &mut self.dock] {
-            if slot.hwnd == 0 {
-                continue;
-            }
-            let ignore = slot.compute_should_ignore_mouse(px, py);
-            if slot.last_click_through != Some(ignore) {
-                slot.last_click_through = Some(ignore);
-                updates[update_count] = (slot.hwnd, ignore);
-                update_count += 1;
-            }
-        }
-
         let disp_coords = self.active_display.as_ref().map(|disp| {
             (
                 disp.physical_point_to_dip(px, py),
                 disp.effective_work_area_dip(self.effective_auto_hide),
             )
         });
+        let mut dock_peek_corridor_hit = false;
         if let Some(((dip_x, dip_y), wa_dip)) = disp_coords {
             transitions = self.edge.tick(dip_x, dip_y, wa_dip, now);
+            if self.edge.dock_peeked && self.dock.rects.is_empty() {
+                dock_peek_corridor_hit =
+                    EdgePeekStateMachine::is_cursor_in_dock_peek_corridor(dip_x, dip_y, wa_dip);
+            }
+        }
+
+        for (is_dock, slot) in [
+            (false, &mut self.desktop),
+            (false, &mut self.island),
+            (true, &mut self.dock),
+        ] {
+            if slot.hwnd == 0 {
+                continue;
+            }
+            let ignore = if is_dock && dock_peek_corridor_hit && !slot.non_interactive {
+                false
+            } else {
+                slot.compute_should_ignore_mouse(px, py)
+            };
+            if slot.last_click_through != Some(ignore) {
+                slot.last_click_through = Some(ignore);
+                updates[update_count] = (slot.hwnd, ignore);
+                update_count += 1;
+            }
         }
 
         let wait = if cursor_moved {
@@ -603,9 +649,19 @@ impl HitTestCoordinator {
         let hwnd_to_update = {
             let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.dirty = true;
+            let dock_corridor_keep_interactive = ignore
+                && matches!(kind, WindowKind::Dock)
+                && cursor_phys.is_some_and(|(px, py)| guard.is_dock_peek_corridor_fallback(px, py));
             let slot = guard.slot_mut(kind);
             if slot.hwnd == 0 {
                 None
+            } else if dock_corridor_keep_interactive {
+                if slot.last_click_through != Some(false) {
+                    slot.last_click_through = Some(false);
+                    Some((slot.hwnd, false))
+                } else {
+                    None
+                }
             } else {
                 slot.resolve_manual_ignore_mouse(ignore, cursor_phys)
                     .map(|next_ignore| (slot.hwnd, next_ignore))
@@ -657,7 +713,14 @@ impl HitTestCoordinator {
                     None
                 }
             } else if let Some((px, py)) = cursor_phys {
-                let desired = slot.compute_should_ignore_mouse(px, py);
+                let fallback_hit = matches!(kind, WindowKind::Dock)
+                    && guard.is_dock_peek_corridor_fallback(px, py);
+                let slot = guard.slot_mut(kind);
+                let desired = if fallback_hit {
+                    false
+                } else {
+                    slot.compute_should_ignore_mouse(px, py)
+                };
                 if slot.last_click_through != Some(desired) {
                     slot.last_click_through = Some(desired);
                     Some((slot.hwnd, desired))

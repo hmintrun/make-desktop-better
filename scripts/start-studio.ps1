@@ -324,21 +324,7 @@ if ((-not (Test-Path -LiteralPath $webviewLoaderDll)) -and (Test-ExeImportsWebVi
 }
 
 if ($Background) {
-    $spawned = $false
-    try {
-        $cim = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-            CommandLine      = "`"$rustReleaseExe`""
-            CurrentDirectory = $rootDir
-        } -ErrorAction Stop
-        if ($cim.ReturnValue -eq 0 -and $cim.ProcessId) {
-            $spawned = $true
-        }
-    } catch {
-        $spawned = $false
-    }
-    if (-not $spawned) {
-        Start-Process -FilePath $rustReleaseExe -WorkingDirectory $rootDir | Out-Null
-    }
+    Start-Process -FilePath $rustReleaseExe -WorkingDirectory $rootDir | Out-Null
     Write-Host "[Liquid Desktop Studio] Launched in background: $rustReleaseExe"
     exit 0
 }
