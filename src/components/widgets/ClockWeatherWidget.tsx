@@ -19,6 +19,7 @@ export interface ClockWeatherWidgetProps {
   theme: ResolvedTheme;
   onRefreshWeather: () => void;
   compactClockMode?: boolean;
+  frozen?: boolean;
 }
 
 const VI_WEEKDAYS = [
@@ -334,6 +335,7 @@ export const ClockWeatherWidget = React.memo(function ClockWeatherWidget({
   theme,
   onRefreshWeather,
   compactClockMode = false,
+  frozen = false,
 }: ClockWeatherWidgetProps) {
   const isLight = theme === 'light';
   const [now, setNow] = useState<Date>(() => new Date());
@@ -347,17 +349,20 @@ export const ClockWeatherWidget = React.memo(function ClockWeatherWidget({
   const [selectedDayKey, setSelectedDayKey] = useState<string | null>(null);
 
   useEffect(() => {
+    if (frozen) return;
+    setNow(new Date());
     const intervalMs = compactClockMode ? 30000 : 1000;
     const id = window.setInterval(() => {
       setNow(new Date());
     }, intervalMs);
     return () => window.clearInterval(id);
-  }, [compactClockMode]);
+  }, [compactClockMode, frozen]);
 
   const hours = String(now.getHours()).padStart(2, '0');
   const minutes = String(now.getMinutes()).padStart(2, '0');
   const secondsEven = now.getSeconds() % 2 === 0;
-  const dateLabel = useMemo(() => formatVietnameseDate(now), [now]);
+  const todayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
+  const dateLabel = useMemo(() => formatVietnameseDate(now), [todayKey]);
 
   const weatherMeta = useMemo(() => {
     if (!weather) return null;
@@ -369,10 +374,10 @@ export const ClockWeatherWidget = React.memo(function ClockWeatherWidget({
     return weather.hourly.slice(0, compactClockMode ? 6 : 4);
   }, [weather, compactClockMode]);
 
-  const calendarCells = useMemo(
-    () => buildCalendarGrid(viewMonth.year, viewMonth.month, now),
-    [viewMonth.year, viewMonth.month, now],
-  );
+  const calendarCells = useMemo(() => {
+    if (!showCalendar) return [];
+    return buildCalendarGrid(viewMonth.year, viewMonth.month, new Date(now.getFullYear(), now.getMonth(), now.getDate()));
+  }, [showCalendar, viewMonth.year, viewMonth.month, todayKey]);
 
   const textSecondary = isLight ? 'text-[#0F172A]/72' : 'text-slate-200/76';
   const textMuted = isLight ? 'text-[#0F172A]/54' : 'text-slate-200/54';
@@ -552,7 +557,7 @@ export const ClockWeatherWidget = React.memo(function ClockWeatherWidget({
                             key={slot.timeIso}
                             className={`rounded-xl border px-1 py-1.5 flex flex-col items-center justify-between gap-0.5 ${subCardClass}`}
                           >
-                            <div className={`text-[9.5px] font-medium tabular-nums ${textMuted}`}>
+                            <div className={`text-[10px] font-medium tabular-nums ${textMuted}`}>
                               {formatCompactHourLabel(slot.timeIso)}
                             </div>
                             <WeatherMicroScene
@@ -569,7 +574,7 @@ export const ClockWeatherWidget = React.memo(function ClockWeatherWidget({
                     : Array.from({ length: 6 }, (_, idx) => (
                         <div
                           key={idx}
-                          className={`rounded-xl border px-1 py-2 text-center text-[9.5px] ${subCardClass} ${textMuted}`}
+                          className={`rounded-xl border px-1 py-2 text-center text-[10px] ${subCardClass} ${textMuted}`}
                         >
                           --h
                         </div>

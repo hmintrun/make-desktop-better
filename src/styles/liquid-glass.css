@@ -34,7 +34,7 @@
   [data-theme="light"] {
     --lg-ink-primary: #0F172A;
     --lg-ink-secondary: rgba(15, 23, 42, 0.74);
-    --lg-ink-muted: rgba(15, 23, 42, 0.56);
+    --lg-ink-muted: rgba(15, 23, 42, 0.66);
     --lg-surface-border: rgba(255, 255, 255, 0.72);
     --lg-surface-inner-top: rgba(255, 255, 255, 0.88);
     --lg-surface-inner-bottom: rgba(15, 23, 42, 0.08);
@@ -50,7 +50,7 @@
   [data-theme="dark"] {
     --lg-ink-primary: #F8FAFC;
     --lg-ink-secondary: rgba(248, 250, 252, 0.76);
-    --lg-ink-muted: rgba(248, 250, 252, 0.54);
+    --lg-ink-muted: rgba(248, 250, 252, 0.64);
     --lg-surface-border: rgba(255, 255, 255, 0.18);
     --lg-surface-inner-top: rgba(255, 255, 255, 0.30);
     --lg-surface-inner-bottom: rgba(0, 0, 0, 0.36);
@@ -78,24 +78,26 @@
     border-radius: 9999px;
   }
 
-  /* Specular sheen tracking pointer --mx / --my (no mix-blend-mode readback) */
+  /* GPU-translated leaf specular sheen sprite (zero subtree style invalidation or gradient repaint) */
   .liquid-glass-sheen {
     position: absolute;
-    inset: 0;
+    left: 0;
+    top: 0;
+    width: 440px;
+    height: 440px;
+    margin-left: -220px;
+    margin-top: -220px;
     pointer-events: none;
-    border-radius: inherit;
+    border-radius: 50%;
     opacity: 0;
+    will-change: transform, opacity;
     transition: opacity 220ms ease;
     background: radial-gradient(
-      220px circle at var(--mx, 50%) var(--my, 20%),
+      circle,
       rgba(255, 255, 255, 0.22) 0%,
       rgba(255, 255, 255, 0.06) 40%,
       transparent 72%
     );
-  }
-
-  .liquid-glass-surface:hover .liquid-glass-sheen {
-    opacity: 1;
   }
 
   /* Fresnel crystal bevel rim */
@@ -405,10 +407,10 @@
     background: #24324a;
     color: #fff;
     border: 1px solid rgb(255 255 255 / 70%);
-    font-size: 9px;
+    font-size: 10px;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
-    line-height: 13px;
+    line-height: 14px;
     text-align: center;
     pointer-events: none;
   }
@@ -434,11 +436,9 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    transform: translateZ(0);
     transition:
       box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1),
       border-color 200ms ease,
-      background 220ms ease,
       filter 200ms ease;
   }
 
@@ -589,8 +589,8 @@
     background: var(--dock-accent);
   }
 
-  /* Dock floating frosted glass tooltip & action bar */
-  .liquid-dock-popover {
+  /* Dock floating frosted glass tooltip & action bar (backdrop-filter scoped to preview mode) */
+  [data-preview="true"] .liquid-dock-popover {
     backdrop-filter: blur(18px) saturate(160%);
     -webkit-backdrop-filter: blur(18px) saturate(160%);
   }
@@ -602,6 +602,8 @@
   }
 
   .liquid-dock-overflow-panel {
+    display: flex;
+    flex-direction: column;
     width: min(304px, calc(100vw - 16px));
     max-height: calc(100dvh - 84px);
     overflow: hidden;
@@ -722,7 +724,7 @@
     padding: 2px 5px;
     background: rgb(16 26 43 / 87%);
     color: #fff;
-    font-size: 9px;
+    font-size: 10px;
     font-weight: 600;
   }
 

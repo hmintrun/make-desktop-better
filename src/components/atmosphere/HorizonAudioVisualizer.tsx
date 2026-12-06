@@ -2,7 +2,6 @@ import React, { useEffect, useRef } from 'react';
 import type {
   AudioSpectrumState,
   HorizonAudioConfig,
-  MediaState,
   ResolvedTheme,
   WorkspaceRuntimeState,
 } from '../../lib/types';
@@ -12,7 +11,7 @@ import { parseAmbientRgb, type RgbColor } from '../widgets/SpotifyWidget';
 export interface HorizonAudioVisualizerProps {
   horizonAudio: HorizonAudioConfig;
   runtime: WorkspaceRuntimeState;
-  media: MediaState | null;
+  isPlaying: boolean;
   subscribeAudio: (cb: (data: AudioSpectrumState) => void) => () => void;
   ambientColor: string | null;
   theme: ResolvedTheme;
@@ -75,7 +74,7 @@ function drawRoundedRectPath(
 export const HorizonAudioVisualizer = React.memo(function HorizonAudioVisualizer({
   horizonAudio,
   runtime,
-  media,
+  isPlaying,
   subscribeAudio,
   ambientColor,
   theme,
@@ -87,19 +86,18 @@ export const HorizonAudioVisualizer = React.memo(function HorizonAudioVisualizer
   const peaksRef = useRef<Float32Array>(new Float32Array(HALF_BARS));
   const envelopeRef = useRef<number>(0);
   const notPlayingSinceRef = useRef<number | null>(
-    media?.status === 'Playing' ? null : performance.now() - IDLE_STOP_MS - 100,
+    isPlaying ? null : performance.now() - IDLE_STOP_MS - 100,
   );
   const wakeRef = useRef<() => void>(() => {});
 
   const liveRef = useRef({
     horizonAudio,
     runtime,
-    isPlaying: media?.status === 'Playing',
+    isPlaying,
     rgb: parseAmbientRgb(ambientColor),
     theme,
   });
 
-  const isPlaying = media?.status === 'Playing';
   liveRef.current = {
     horizonAudio,
     runtime,
@@ -185,6 +183,7 @@ export const HorizonAudioVisualizer = React.memo(function HorizonAudioVisualizer
 
     let disposed = false;
     let rafId = 0;
+    let timerId = 0;
     let running = false;
     let lastDrawMs = 0;
     const frameIntervalMs = 1000 / targetFps;
@@ -195,12 +194,30 @@ export const HorizonAudioVisualizer = React.memo(function HorizonAudioVisualizer
     const ribbonY2 = new Float32Array(RIBBON_HALF_POINTS * 2 + 1);
 
     const stopLoop = () => {
+      if (timerId) {
+        window.clearTimeout(timerId);
+        timerId = 0;
+      }
       if (rafId) {
         window.cancelAnimationFrame(rafId);
         rafId = 0;
       }
       running = false;
       lastDrawMs = 0;
+    };
+
+    const scheduleNext = (delayMs: number) => {
+      if (disposed || !running) return;
+      if (delayMs > 4) {
+        timerId = window.setTimeout(() => {
+          timerId = 0;
+          if (!disposed && running) {
+            rafId = window.requestAnimationFrame(drawFrame);
+          }
+        }, delayMs);
+      } else {
+        rafId = window.requestAnimationFrame(drawFrame);
+      }
     };
 
     const drawSmoothRibbonPath = (
@@ -234,13 +251,14 @@ export const HorizonAudioVisualizer = React.memo(function HorizonAudioVisualizer
     };
 
     const drawFrame = (nowMs: number) => {
+      rafId = 0;
       if (disposed) {
         stopLoop();
         return;
       }
 
-      if (lastDrawMs !== 0 && nowMs - lastDrawMs < frameIntervalMs * 0.92) {
-        rafId = window.requestAnimationFrame(drawFrame);
+      if (lastDrawMs !== 0 && nowMs - lastDrawMs < frameIntervalMs * 0.85) {
+        scheduleNext(Math.max(0, frameIntervalMs - (nowMs - lastDrawMs)));
         return;
       }
 
@@ -532,7 +550,8 @@ export const HorizonAudioVisualizer = React.memo(function HorizonAudioVisualizer
         ctx.restore();
       }
 
-      rafId = window.requestAnimationFrame(drawFrame);
+      const renderMs = performance.now() - nowMs;
+      scheduleNext(Math.max(0, frameIntervalMs - Math.max(0, renderMs) - 2));
     };
 
     const startLoop = () => {

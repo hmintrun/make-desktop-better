@@ -120,10 +120,10 @@ export const LiquidGlassFilters = React.memo(function LiquidGlassFilters({
       <defs>
         <filter
           id="liquid-refract-card"
-          x="-6%"
-          y="-6%"
-          width="112%"
-          height="112%"
+          x="0%"
+          y="0%"
+          width="100%"
+          height="100%"
           colorInterpolationFilters="sRGB"
         >
           {cardMapUrl && (

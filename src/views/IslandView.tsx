@@ -21,7 +21,11 @@ import type {
 } from '../lib/types';
 import { extractDominantColor } from '../lib/color-extract';
 import { parseDominantColorHex } from '../lib/tauri-api';
-import { resolveAutoTheme, sampleImageLuminance } from '../lib/contrast';
+import {
+  mapScreenRectToWallpaperImage,
+  resolveAutoTheme,
+  sampleImageLuminance,
+} from '../lib/contrast';
 import { resolveRuntimeEcoState } from '../lib/eco';
 import {
   WIDGET_DIMENSIONS,
@@ -32,9 +36,9 @@ import {
 } from '../lib/layout-utils';
 import { tickPomodoro } from '../lib/pomodoro';
 import { DEFAULT_COUNTDOWNS, SCENE_PRESETS } from '../lib/scenes';
-import { LiquidGlassFilters } from '../components/glass/LiquidGlassFilters';
+import { buildRustBlurredWallpaperUrl } from '../lib/wallpaper-cache';
 import { DynamicIsland } from '../components/island/DynamicIsland';
-import { DEMO_CITIES, createDemoBundle, getLocalDateStr } from './DesktopView';
+import { DEMO_CITIES, createDemoBundle, getLocalDateStr } from '../lib/demo-data';
 
 const DEFAULT_RUNTIME: WorkspaceRuntimeState = {
   desktopOccluded: false,
@@ -117,8 +121,17 @@ export function IslandView() {
   const [telemetry, setTelemetry] = useState<TelemetryState | null>(
     isElectron ? null : initialDemo.telemetry,
   );
-  const [audioMeta, setAudioMeta] = useState<AudioSpectrumState | null>(
-    isElectron ? null : initialDemo.audio,
+  const [audioMeta, setAudioMeta] = useState<Pick<
+    AudioSpectrumState,
+    'volume' | 'muted' | 'mode'
+  > | null>(() =>
+    isElectron || !initialDemo.audio
+      ? null
+      : {
+          volume: initialDemo.audio.volume,
+          muted: initialDemo.audio.muted,
+          mode: initialDemo.audio.mode,
+        },
   );
   const [pomodoro, setPomodoro] = useState<PomodoroState>(initialDemo.pomodoro);
   const [ambientColor, setAmbientColor] = useState<string | null>(null);
@@ -134,6 +147,7 @@ export function IslandView() {
   });
   const [externalToast, setExternalToast] = useState<ToastNotification | null>(null);
   const [islandExpanded, setIslandExpanded] = useState(false);
+  const [pulseInteractive, setPulseInteractive] = useState(false);
   const islandRootRef = useRef<HTMLDivElement | null>(null);
   const lastReportedIslandRectsRef = useRef<string>('');
 
@@ -177,7 +191,7 @@ export function IslandView() {
       ) {
         return prev;
       }
-      return data;
+      return { volume: data.volume, muted: data.muted, mode: data.mode };
     });
   }, []);
 
@@ -222,7 +236,11 @@ export function IslandView() {
       setTelemetry(initial.telemetry);
       if (initial.audio) {
         latestAudioRef.current = initial.audio;
-        setAudioMeta(initial.audio);
+        setAudioMeta({
+          volume: initial.audio.volume,
+          muted: initial.audio.muted,
+          mode: initial.audio.mode,
+        });
         audioListenersRef.current.forEach((cb) => cb(initial.audio!));
       }
       setPomodoro(initial.pomodoro);
@@ -244,7 +262,19 @@ export function IslandView() {
         setActiveDisplay(payload.activeDisplay);
       }),
       api.onWallpaper((wp) => setWallpaper(wp)),
-      api.onPomodoro((p) => setPomodoro(p)),
+      api.onPomodoro((p) =>
+        setPomodoro((prev) =>
+          prev.remainingSec === p.remainingSec &&
+          prev.running === p.running &&
+          prev.phase === p.phase &&
+          prev.completedToday === p.completedToday &&
+          prev.activeTaskId === p.activeTaskId &&
+          prev.totalSec === p.totalSec &&
+          prev.completedDate === p.completedDate
+            ? prev
+            : p,
+        ),
+      ),
       api.onOpenSettings(() => {
         lastInteractiveRef.current = true;
         api.setIgnoreMouse('island', false);
@@ -335,10 +365,21 @@ export function IslandView() {
     };
   }, [media?.dominantColorHex, media?.thumbnailBase64]);
 
-  // Sample wallpaper top-center luminance for Auto theme
+  // Sample wallpaper top-center luminance using downscaled thumbnail when available
   useEffect(() => {
     if (!wallpaper?.url) return;
     let cancelled = false;
+    const thumbUrl = wallpaper.blurredUrlBase
+      ? buildRustBlurredWallpaperUrl(
+          wallpaper.url,
+          2,
+          320,
+          180,
+          wallpaper.style,
+          wallpaper.blurredUrlBase,
+        )
+      : null;
+    const primarySrc = thumbUrl || wallpaper.url;
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
@@ -346,23 +387,43 @@ export function IslandView() {
       const w = img.naturalWidth || img.width;
       const h = img.naturalHeight || img.height;
       if (w > 0 && h > 0) {
-        const lum = sampleImageLuminance(img, {
-          x: w * 0.35,
-          y: 0,
-          width: w * 0.3,
-          height: Math.max(24, h * 0.12),
-        });
+        const mw = activeDisplay?.bounds.width || 1920;
+        const mh = activeDisplay?.bounds.height || 1080;
+        const mapped = mapScreenRectToWallpaperImage(
+          {
+            x: mw * 0.35,
+            y: 0,
+            width: mw * 0.3,
+            height: Math.max(24, mh * 0.12),
+          },
+          { width: mw, height: mh },
+          w,
+          h,
+          wallpaper.style,
+        );
+        const lum = sampleImageLuminance(img, mapped);
         setWallpaperLuminance(lum);
       }
     };
-    img.src = wallpaper.url;
+    img.onerror = () => {
+      if (!cancelled && img.src !== wallpaper.url) {
+        img.src = wallpaper.url;
+      }
+    };
+    img.src = primarySrc;
     return () => {
       cancelled = true;
     };
-  }, [wallpaper?.url]);
+  }, [
+    wallpaper?.url,
+    wallpaper?.blurredUrlBase,
+    wallpaper?.style,
+    activeDisplay?.bounds.width,
+    activeDisplay?.bounds.height,
+  ]);
 
   const resolvedTheme: ResolvedTheme = useMemo(
-    () => resolveAutoTheme(wallpaperLuminance, config.themeMode),
+    () => resolveAutoTheme(wallpaperLuminance, config.themeMode, 0.38),
     [wallpaperLuminance, config.themeMode],
   );
 
@@ -398,6 +459,7 @@ export function IslandView() {
   const handleExpandedChange = useCallback((expanded: boolean) => {
     setIslandExpanded(expanded);
     window.liquidAPI?.setIslandExpanded?.(expanded);
+    window.liquidAPI?.setFocusable?.('island', expanded);
   }, []);
 
   const handleMediaAction = useCallback(
@@ -667,7 +729,7 @@ export function IslandView() {
     const visibility = resolveIslandVisibilityState(
       config.islandMode,
       islandAutoHide.obstructed,
-      islandAutoHide.peeked,
+      islandAutoHide.peeked || pulseInteractive,
       islandExpanded,
     );
 
@@ -701,7 +763,7 @@ export function IslandView() {
 
     const measurePill = () => {
       const root = islandRootRef.current;
-      const pillEl = root?.querySelector<HTMLElement>('.relative.z-10');
+      const pillEl = root?.querySelector<HTMLElement>('[data-island-surface="true"]');
       const rawRect = pillEl?.getBoundingClientRect();
       if (rawRect && rawRect.width > 0 && rawRect.height > 0) {
         const pad = 4;
@@ -721,8 +783,8 @@ export function IslandView() {
       }
 
       const vw = Math.max(1, Math.round(window.innerWidth || 520));
-      const pillW = Math.round(248 * islandScale);
-      const pillH = Math.round(46 * islandScale);
+      const pillW = Math.round((pulseInteractive ? 344 : 248) * islandScale);
+      const pillH = Math.round((pulseInteractive ? 52 : 46) * islandScale);
       reportRects([
         {
           x: Math.max(0, Math.round((vw - pillW) / 2)),
@@ -736,7 +798,7 @@ export function IslandView() {
     measurePill();
 
     const root = islandRootRef.current;
-    const pillEl = root?.querySelector<HTMLElement>('.relative.z-10');
+    const pillEl = root?.querySelector<HTMLElement>('[data-island-surface="true"]');
     const resizeObs =
       typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => measurePill()) : null;
     if (resizeObs && pillEl) {
@@ -753,6 +815,7 @@ export function IslandView() {
     };
   }, [
     islandExpanded,
+    pulseInteractive,
     config.islandMode,
     islandAutoHide.obstructed,
     islandAutoHide.peeked,
@@ -766,7 +829,6 @@ export function IslandView() {
       className="w-full h-full overflow-hidden"
       style={{ background: 'transparent' }}
     >
-      <LiquidGlassFilters refractionScale={config.glassRefraction} />
       <div
         className="w-full h-full"
         style={{
@@ -805,6 +867,7 @@ export function IslandView() {
           onToggleEco={handleToggleEco}
           onHoverInteractive={handleHoverInteractive}
           onExpandedChange={handleExpandedChange}
+          onPulseInteractiveChange={setPulseInteractive}
         />
       </div>
     </div>

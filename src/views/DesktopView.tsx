@@ -4,19 +4,19 @@ import type {
   AudioSpectrumState,
   CityResult,
   DisplayInfo,
-  DockAppsSnapshot,
-  DockPinnedItem,
   HeroClockConfig,
   InteractiveRect,
   LayoutPreset,
   MediaState,
   PerformanceMode,
+  PomodoroDurations,
   PomodoroState,
   ProcessInfo,
   ResolvedTheme,
   SceneId,
   TelemetryState,
   ToastNotification,
+  TodoItem,
   WallpaperInfo,
   WeatherState,
   WidgetId,
@@ -25,7 +25,11 @@ import type {
 } from '../lib/types';
 import { extractDominantColor } from '../lib/color-extract';
 import { parseDominantColorHex } from '../lib/tauri-api';
-import { resolveAutoTheme, sampleImageLuminance } from '../lib/contrast';
+import {
+  mapScreenRectToWallpaperImage,
+  resolveAutoTheme,
+  sampleImageLuminance,
+} from '../lib/contrast';
 import { resolveRuntimeEcoState } from '../lib/eco';
 import {
   WIDGET_DIMENSIONS,
@@ -43,7 +47,18 @@ import {
   tickPomodoro,
   togglePomodoroRunning,
 } from '../lib/pomodoro';
-import { SCENE_PRESETS, createDefaultCountdowns } from '../lib/scenes';
+import { SCENE_PRESETS } from '../lib/scenes';
+import { buildRustBlurredWallpaperUrl } from '../lib/wallpaper-cache';
+import {
+  DEMO_ALBUM_DATA_URL,
+  DEMO_CITIES,
+  DEMO_PROCESSES,
+  DEMO_WALLPAPER_SVG,
+  DEMO_WALLPAPER_URL,
+  createDemoBundle,
+  getLocalDateStr,
+  type DemoBundle,
+} from '../lib/demo-data';
 import { LivingAtmosphereCanvas } from '../components/atmosphere/LivingAtmosphereCanvas';
 import { HorizonAudioVisualizer } from '../components/atmosphere/HorizonAudioVisualizer';
 import { LiquidGlassFilters } from '../components/glass/LiquidGlassFilters';
@@ -55,397 +70,278 @@ import { StudyFocusWidget } from '../components/widgets/StudyFocusWidget';
 import { HeroClockWidget } from '../components/widgets/HeroClockWidget';
 import { DynamicIsland } from '../components/island/DynamicIsland';
 
-/** Warm beige & neutral minimalist collage SVG data-URL wallpaper for browser preview mode. */
-export const DEMO_WALLPAPER_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">
-  <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#F2EAE0"/>
-      <stop offset="48%" stop-color="#E7D9C8"/>
-      <stop offset="100%" stop-color="#DBC8B2"/>
-    </linearGradient>
-    <radialGradient id="sunWash" cx="72%" cy="24%" r="52%">
-      <stop offset="0%" stop-color="#FAF4EB" stop-opacity="0.95"/>
-      <stop offset="65%" stop-color="#EFE4D6" stop-opacity="0.35"/>
-      <stop offset="100%" stop-color="#E6D5C0" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="arch" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#D7C3AA" stop-opacity="0.72"/>
-      <stop offset="100%" stop-color="#C6AF93" stop-opacity="0.52"/>
-    </linearGradient>
-    <linearGradient id="sage" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#CBD1C2" stop-opacity="0.72"/>
-      <stop offset="100%" stop-color="#AEB8A2" stop-opacity="0.55"/>
-    </linearGradient>
-    <linearGradient id="clay" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#DFC4B2" stop-opacity="0.8"/>
-      <stop offset="100%" stop-color="#C9A28C" stop-opacity="0.58"/>
-    </linearGradient>
-  </defs>
-  <rect width="1920" height="1080" fill="url(#bg)"/>
-  <rect width="1920" height="1080" fill="url(#sunWash)"/>
-  <circle cx="1520" cy="240" r="270" fill="url(#clay)"/>
-  <path d="M 300 1080 L 300 460 A 260 260 0 0 1 820 460 L 820 1080 Z" fill="url(#arch)"/>
-  <rect x="930" y="180" width="440" height="680" rx="220" fill="url(#sage)"/>
-  <circle cx="520" cy="300" r="145" fill="#F8F1E7" fill-opacity="0.72"/>
-  <path d="M 0 820 Q 420 680 960 800 T 1920 740 L 1920 1080 L 0 1080 Z" fill="#EFE4D6" fill-opacity="0.7"/>
-  <path d="M 1180 420 C 1320 330 1580 350 1690 520 C 1790 670 1640 890 1400 880 C 1220 870 1080 510 1180 420 Z" fill="#E6D2BC" fill-opacity="0.65"/>
-</svg>`;
+export {
+  DEMO_ALBUM_DATA_URL,
+  DEMO_CITIES,
+  DEMO_PROCESSES,
+  DEMO_WALLPAPER_SVG,
+  DEMO_WALLPAPER_URL,
+  createDemoBundle,
+  getLocalDateStr,
+  type DemoBundle,
+};
 
-export const DEMO_WALLPAPER_URL = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(DEMO_WALLPAPER_SVG)}`;
+type AudioMeta = Pick<AudioSpectrumState, 'volume' | 'muted' | 'mode'>;
 
-const DEMO_ALBUM_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="180" height="180" viewBox="0 0 180 180">
-  <defs>
-    <linearGradient id="alb" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#1E3A5F"/>
-      <stop offset="52%" stop-color="#D97757"/>
-      <stop offset="100%" stop-color="#F2B880"/>
-    </linearGradient>
-  </defs>
-  <rect width="180" height="180" fill="url(#alb)"/>
-  <circle cx="90" cy="78" r="38" fill="#FFF7ED" fill-opacity="0.88"/>
-  <path d="M 0 132 Q 55 102 108 130 T 180 120 L 180 180 L 0 180 Z" fill="#172554" fill-opacity="0.58"/>
-</svg>`;
-
-export const DEMO_ALBUM_DATA_URL = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(DEMO_ALBUM_SVG)}`;
-
-export const DEMO_PROCESSES: ProcessInfo[] = [
-  { pid: 4120, name: 'Spotify', cpuPercent: 3.4, ramMb: 286 },
-  { pid: 8840, name: 'Code', cpuPercent: 5.1, ramMb: 612 },
-  { pid: 1024, name: 'msedge', cpuPercent: 2.7, ramMb: 448 },
-  { pid: 7312, name: 'LiquidDesktop', cpuPercent: 1.8, ramMb: 194 },
-  { pid: 3320, name: 'explorer', cpuPercent: 0.9, ramMb: 128 },
-];
-
-export const DEMO_CITIES: CityResult[] = [
-  { name: 'Ho Chi Minh City', country: 'Vietnam', admin1: 'Ho Chi Minh', lat: 10.8231, lon: 106.6297 },
-  { name: 'Ha Noi', country: 'Vietnam', admin1: 'Hanoi', lat: 21.0285, lon: 105.8542 },
-  { name: 'Da Nang', country: 'Vietnam', admin1: 'Da Nang', lat: 16.0544, lon: 108.2022 },
-  { name: 'Tokyo', country: 'Japan', admin1: 'Tokyo', lat: 35.6762, lon: 139.6503 },
-  { name: 'Singapore', country: 'Singapore', lat: 1.3521, lon: 103.8198 },
-];
-
-const DEMO_DOCK_PINNED: DockPinnedItem[] = [
-  { id: 'pin-explorer', name: 'File Explorer', targetPath: 'explorer.exe', iconKey: 'explorer' },
-  { id: 'pin-code', name: 'Visual Studio Code', targetPath: 'Code.exe', iconKey: 'code' },
-  { id: 'pin-antigravity', name: 'Antigravity', targetPath: 'Antigravity.exe', iconKey: 'antigravity' },
-  { id: 'pin-chrome', name: 'Google Chrome', targetPath: 'chrome.exe', iconKey: 'chrome' },
-  { id: 'pin-spotify', name: 'Spotify', targetPath: 'Spotify.exe', iconKey: 'spotify' },
-  { id: 'pin-discord', name: 'Discord', targetPath: 'Discord.exe', iconKey: 'discord' },
-];
-
-export function getLocalDateStr(d: Date = new Date()): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
+interface DesktopWidgetContainerProps {
+  id: WidgetId;
+  pos: WidgetPosition;
+  scaledWidth: number;
+  scaledHeight: number;
+  baseWidth: number;
+  baseHeight: number;
+  uiScale: number;
+  sliceX: number;
+  sliceY: number;
+  widgetTheme: ResolvedTheme;
+  isDragging: boolean;
+  layoutLocked: boolean;
+  frozen: boolean;
+  ecoMode: PerformanceMode;
+  wallpaperUrl: string | null;
+  blurredUrlBase: string | null;
+  wallpaperStyle: WallpaperInfo['style'];
+  scaledMonitorSize: { width: number; height: number };
+  rawMonitorSize: { width: number; height: number };
+  glassBlur: number;
+  glassRefraction: number;
+  glassOpacity: number;
+  ambientColor: string | null;
+  // Per-widget selective props (undefined for non-matching widgets so React.memo skips unrelated 1Hz ticks)
+  heroClock?: HeroClockConfig;
+  media?: MediaState | null;
+  audioMeta?: AudioMeta | null;
+  subscribeAudio?: (cb: (data: AudioSpectrumState) => void) => () => void;
+  telemetry?: TelemetryState | null;
+  telemetryHistory?: TelemetryState[];
+  processes?: ProcessInfo[];
+  weather?: WeatherState | null;
+  compactClockMode?: boolean;
+  pomodoro?: PomodoroState;
+  durations?: PomodoroDurations;
+  todos?: TodoItem[];
+  onRegisterNode: (id: WidgetId, el: HTMLDivElement | null) => void;
+  onWidgetEnter: (id: WidgetId) => void;
+  onWidgetLeave: (id: WidgetId) => void;
+  onDragBegin: (id: WidgetId, e: React.PointerEvent<HTMLDivElement>) => void;
+  onDragMove: (id: WidgetId, e: React.PointerEvent<HTMLDivElement>) => void;
+  onDragEnd: (id: WidgetId, e: React.PointerEvent<HTMLDivElement>) => void;
+  onDragCancel: (id: WidgetId, e: React.PointerEvent<HTMLDivElement>) => void;
+  onUpdateHeroClock: (patch: Partial<HeroClockConfig>) => void;
+  onInputFocusChange: (focused: boolean) => void;
+  onMediaAction: (action: 'playPause' | 'next' | 'prev' | 'seek', positionSec?: number) => void;
+  onSetVolume: (level?: number, mute?: boolean) => void;
+  onOpenSpotify: () => void;
+  onRequestProcesses: () => void;
+  onRefreshWeather: () => void;
+  onUpdatePomodoro: (next: PomodoroState) => void;
+  onUpdateTodos: (next: TodoItem[]) => void;
 }
 
-export interface DemoBundle {
-  config: AppConfig;
-  displays: DisplayInfo[];
-  activeDisplay: DisplayInfo;
-  wallpaper: WallpaperInfo;
-  media: MediaState;
-  telemetry: TelemetryState;
-  telemetryHistory: TelemetryState[];
-  audio: AudioSpectrumState;
-  weather: WeatherState;
-  pomodoro: PomodoroState;
-  runtime: WorkspaceRuntimeState;
-  dockApps: DockAppsSnapshot;
-}
+const DesktopWidgetContainer = React.memo(function DesktopWidgetContainer({
+  id,
+  pos,
+  scaledWidth,
+  scaledHeight,
+  baseWidth,
+  baseHeight,
+  uiScale,
+  sliceX,
+  sliceY,
+  widgetTheme,
+  isDragging,
+  layoutLocked,
+  frozen,
+  ecoMode,
+  wallpaperUrl,
+  blurredUrlBase,
+  wallpaperStyle,
+  scaledMonitorSize,
+  rawMonitorSize,
+  glassBlur,
+  glassRefraction,
+  glassOpacity,
+  ambientColor,
+  heroClock,
+  media,
+  audioMeta,
+  subscribeAudio,
+  telemetry,
+  telemetryHistory,
+  processes,
+  weather,
+  compactClockMode,
+  pomodoro,
+  durations,
+  todos,
+  onRegisterNode,
+  onWidgetEnter,
+  onWidgetLeave,
+  onDragBegin,
+  onDragMove,
+  onDragEnd,
+  onDragCancel,
+  onUpdateHeroClock,
+  onInputFocusChange,
+  onMediaAction,
+  onSetVolume,
+  onOpenSpotify,
+  onRequestProcesses,
+  onRefreshWeather,
+  onUpdatePomodoro,
+  onUpdateTodos,
+}: DesktopWidgetContainerProps) {
+  const slicePosition = useMemo(
+    () => ({ x: sliceX / uiScale, y: sliceY / uiScale }),
+    [sliceX, sliceY, uiScale],
+  );
 
-export function createDemoBundle(width = 1600, height = 960): DemoBundle {
-  const safeW = Math.max(960, width);
-  const safeH = Math.max(640, height);
-  const display: DisplayInfo = {
-    id: 1,
-    label: 'Màn hình chính',
-    isPrimary: true,
-    bounds: { x: 0, y: 0, width: safeW, height: safeH },
-    workArea: { x: 0, y: 0, width: safeW, height: safeH },
-    scaleFactor: 1,
-  };
+  const effectiveRefraction =
+    isDragging || frozen || ecoMode === 'ultraLight' ? 0 : glassRefraction;
+  const isLight = widgetTheme === 'light';
 
-  const today = getLocalDateStr();
-  const now = Date.now();
-  const nowDate = new Date(now);
-  const hourly = Array.from({ length: 6 }, (_, i) => {
-    const dt = new Date(now + i * 3600 * 1000);
-    const iso = `${getLocalDateStr(dt)}T${String(dt.getHours()).padStart(2, '0')}:00`;
-    return {
-      timeIso: iso,
-      tempC: Number((27.7 + Math.sin(i * 0.7) * 1.3).toFixed(1)),
-      weatherCode: i === 2 ? 2 : i === 4 ? 1 : 0,
-      isDay: dt.getHours() >= 6 && dt.getHours() < 18,
-    };
-  });
+  return (
+    <div
+      ref={(el) => onRegisterNode(id, el)}
+      style={{
+        position: 'absolute',
+        left: pos.x,
+        top: pos.y,
+        width: scaledWidth,
+        height: scaledHeight,
+        zIndex: isDragging ? 30 : 10,
+        cursor: layoutLocked ? 'default' : isDragging ? 'grabbing' : 'grab',
+        willChange: isDragging ? 'transform' : undefined,
+      }}
+    >
+      <div
+        style={{
+          width: baseWidth,
+          height: baseHeight,
+          transform: uiScale === 1 ? undefined : `scale(${uiScale})`,
+          transformOrigin: 'top left',
+        }}
+      >
+        {id === 'heroClock' && heroClock ? (
+          <div
+            className="w-full h-full"
+            onPointerEnter={() => onWidgetEnter(id)}
+            onPointerLeave={() => onWidgetLeave(id)}
+            onPointerDown={(e) => onDragBegin(id, e)}
+            onPointerMove={(e) => onDragMove(id, e)}
+            onPointerUp={(e) => onDragEnd(id, e)}
+            onPointerCancel={(e) => onDragCancel(id, e)}
+          >
+            <HeroClockWidget
+              heroClock={heroClock}
+              theme={widgetTheme}
+              locked={layoutLocked}
+              frozen={frozen}
+              onUpdateHeroClock={onUpdateHeroClock}
+              onInputFocusChange={onInputFocusChange}
+            />
+          </div>
+        ) : (
+          <div
+            data-theme={widgetTheme}
+            data-locked={layoutLocked ? 'true' : 'false'}
+            className={`relative w-full h-full rounded-[26px] ${
+              isLight ? 'liquid-theme-light' : 'liquid-theme-dark'
+            }`}
+            onPointerEnter={() => onWidgetEnter(id)}
+            onPointerLeave={() => onWidgetLeave(id)}
+            onPointerDown={(e) => onDragBegin(id, e)}
+            onPointerMove={(e) => onDragMove(id, e)}
+            onPointerUp={(e) => onDragEnd(id, e)}
+            onPointerCancel={(e) => onDragCancel(id, e)}
+          >
+            {/* Absolute optical glass backdrop sibling (memoized independently from 1Hz widget content) */}
+            <LiquidGlassSurface
+              theme={widgetTheme}
+              wallpaperUrl={wallpaperUrl}
+              blurredUrlBase={blurredUrlBase}
+              wallpaperStyle={wallpaperStyle}
+              position={slicePosition}
+              monitorSize={scaledMonitorSize}
+              cacheMonitorSize={rawMonitorSize}
+              blur={glassBlur}
+              refraction={effectiveRefraction}
+              opacity={glassOpacity}
+              ambientColor={ambientColor}
+              locked={layoutLocked}
+              interactive
+              className="w-full h-full"
+              style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 0 }}
+            />
 
-  const baseTelemetry: TelemetryState = {
-    cpuName: 'Intel(R) Core(TM) Ultra 5 135H',
-    cpuCores: 14,
-    cpuThreads: 18,
-    cpuPercent: 24.5,
-    cpuClockGhz: 3.12,
-    ramUsedGb: 8.6,
-    ramTotalGb: 14.9,
-    ramPercent: 57.7,
-    gpuName: 'Intel(R) Arc(TM) Graphics',
-    gpuPercent: 18.4,
-    gpuDecodePercent: 4.2,
-    gpuMemUsedGb: 2.3,
-    netName: 'Wi-Fi 6E AX211',
-    netRxBps: 142800,
-    netTxBps: 36400,
-    batteryPercent: 94,
-    batteryCharging: true,
-    batteryAcOnline: true,
-    batteryLifeSec: -1,
-    timestamp: now,
-  };
+            {/* Foreground interactive widget layer */}
+            <div
+              style={{
+                position: 'relative',
+                zIndex: 5,
+                width: '100%',
+                height: '100%',
+                contain: 'layout paint style',
+                transform: 'translateZ(0)',
+                color: 'var(--lg-ink-primary)',
+              }}
+            >
+              {id === 'spotify' && (
+                <SpotifyWidget
+                  media={media ?? null}
+                  audio={audioMeta}
+                  subscribeAudio={subscribeAudio}
+                  theme={widgetTheme}
+                  ambientColor={ambientColor}
+                  frozen={frozen}
+                  ecoMode={ecoMode}
+                  onMediaAction={onMediaAction}
+                  onSetVolume={onSetVolume}
+                  onOpenSpotify={onOpenSpotify}
+                />
+              )}
 
-  const telemetryHistory: TelemetryState[] = Array.from({ length: 24 }, (_, idx) => ({
-    ...baseTelemetry,
-    cpuPercent: Number((21 + Math.sin(idx * 0.45) * 7.5 + (idx % 3)).toFixed(1)),
-    ramPercent: Number((56.2 + Math.cos(idx * 0.2) * 1.8).toFixed(1)),
-    gpuPercent: Number((15 + Math.sin(idx * 0.55) * 6.2).toFixed(1)),
-    timestamp: now - (23 - idx) * 1200,
-  }));
+              {id === 'telemetry' && (
+                <TelemetryWidget
+                  telemetry={telemetry ?? null}
+                  history={telemetryHistory ?? []}
+                  processes={processes ?? []}
+                  theme={widgetTheme}
+                  frozen={frozen}
+                  onRequestProcesses={onRequestProcesses}
+                />
+              )}
 
-  return {
-    config: {
-      themeMode: 'auto',
-      islandMode: 'smart',
-      glassBlur: 20,
-      glassRefraction: 12,
-      glassOpacity: 0.34,
-      layoutLocked: false,
-      activeDisplayId: 1,
-      autostart: false,
-      city: { name: 'Ho Chi Minh City', country: 'Vietnam', lat: 10.8231, lon: 106.6297 },
-      layoutsByDisplay: {
-        '1': getDefaultLayout(safeW, safeH, 'showcase'),
-      },
-      todos: [
-        { id: 'demo-1', text: 'Ôn tập Hệ điều hành — Deadlock & Paging', done: false, createdAt: now - 3600000 },
-        { id: 'demo-2', text: 'Hoàn thành Lab Mạng máy tính', done: false, createdAt: now - 1800000 },
-        { id: 'demo-3', text: 'Đọc paper Attention Is All You Need', done: true, createdAt: now - 7200000 },
-      ],
-      pomodoroDurations: { focusMin: 25, shortBreakMin: 5, longBreakMin: 15 },
-      activeScene: 'showcase',
-      heroClock: {
-        font: 'liquid',
-        showSeconds: false,
-        showDayProgress: true,
-        showGreeting: true,
-        countdowns: createDefaultCountdowns(nowDate),
-      },
-      atmosphere: {
-        enabled: true,
-        weatherParticles: true,
-        ambientAurora: true,
-        cursorRipple: true,
-        intensity: 0.72,
-      },
-      horizonAudio: {
-        enabled: true,
-        style: 'ribbon',
-        opacity: 0.78,
-      },
-      dock: {
-        enabled: true,
-        mode: 'smart',
-        iconStyle: 'squircle-color',
-        magnification: true,
-        showRunningApps: true,
-        showSceneSwitcher: false,
-        groupWindows: true,
-        pinnedItems: [],
-      },
-      taskbar: {
-        hybridAutoHide: false,
-        style: 'default',
-        centerAlign: false,
-        compactSearch: false,
-      },
-      eco: {
-        performanceMode: 'balanced',
-        pauseWhenOccluded: true,
-        pauseOnFullscreen: true,
-        autoEcoOnBattery: true,
-        batteryThresholdPct: 30,
-        studioEnabled: true,
-      },
-    },
-    displays: [
-      display,
-      {
-        id: 2,
-        label: 'Màn hình phụ',
-        isPrimary: false,
-        bounds: { x: safeW, y: 0, width: 1280, height: 800 },
-        workArea: { x: safeW, y: 0, width: 1280, height: 800 },
-        scaleFactor: 1,
-      },
-    ],
-    activeDisplay: display,
-    wallpaper: {
-      url: DEMO_WALLPAPER_URL,
-      style: 'fill',
-      revision: 1,
-    },
-    media: {
-      sourceApp: 'Spotify.exe',
-      isSpotify: true,
-      title: 'Anh Chỉ Muốn',
-      artist: 'Ronboogz',
-      album: 'Anh Chỉ Muốn (Single)',
-      status: 'Playing',
-      positionSec: 74,
-      durationSec: 184,
-      thumbnailBase64: DEMO_ALBUM_DATA_URL,
-      updatedAt: nowDate.getTime(),
-    },
-    telemetry: baseTelemetry,
-    telemetryHistory,
-    audio: {
-      bands: [0.35, 0.56, 0.72, 0.64, 0.48, 0.68, 0.79, 0.54, 0.42, 0.61, 0.51, 0.39, 0.31, 0.25, 0.2, 0.16],
-      peakL: 0.62,
-      peakR: 0.58,
-      volume: 0.68,
-      muted: false,
-      mode: 'loopback',
-    },
-    weather: {
-      cityName: 'Ho Chi Minh City',
-      country: 'Vietnam',
-      tempC: 27.7,
-      feelsLikeC: 30.4,
-      humidity: 74,
-      windKmh: 11,
-      weatherCode: 2,
-      isDay: nowDate.getHours() >= 6 && nowDate.getHours() < 18,
-      hourly,
-      updatedAt: now,
-    },
-    pomodoro: {
-      phase: 'focus',
-      running: true,
-      remainingSec: 18 * 60 + 25,
-      totalSec: 25 * 60,
-      completedToday: 2,
-      completedDate: today,
-      activeTaskId: 'demo-1',
-    },
-    runtime: {
-      desktopOccluded: false,
-      fullscreenActive: false,
-      dockObstructed: false,
-      dockPeeked: false,
-      onBattery: false,
-      effectivePerformanceMode: 'balanced',
-      frozen: false,
-      studioEnabled: true,
-    },
-    dockApps: {
-      pinned: DEMO_DOCK_PINNED.map((item) => ({ ...item })),
-      running: [
-        {
-          hwnd: '10001',
-          pid: 8840,
-          processName: 'Code',
-          exePath: 'C:\\Program Files\\Microsoft VS Code\\Code.exe',
-          title: 'DesktopView.tsx — Visual Studio Code',
-          isActive: true,
-          isMinimized: false,
-          iconDataUrl: null,
-        },
-        {
-          hwnd: '10002',
-          pid: 5320,
-          processName: 'chrome',
-          exePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-          title: 'HCMUS Portal - Google Chrome',
-          isActive: false,
-          isMinimized: false,
-          iconDataUrl: null,
-        },
-        {
-          hwnd: '10003',
-          pid: 5320,
-          processName: 'chrome',
-          exePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-          title: 'YouTube Music - Google Chrome',
-          isActive: false,
-          isMinimized: true,
-          iconDataUrl: null,
-        },
-        {
-          hwnd: '10004',
-          pid: 5320,
-          processName: 'chrome',
-          exePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-          title: 'Attention Is All You Need - PDF - Google Chrome',
-          isActive: false,
-          isMinimized: false,
-          iconDataUrl: null,
-        },
-        {
-          hwnd: '10005',
-          pid: 4120,
-          processName: 'Spotify',
-          exePath: '%APPDATA%\\Spotify\\Spotify.exe',
-          title: 'Ronboogz - Anh Chỉ Muốn',
-          isActive: false,
-          isMinimized: false,
-          iconDataUrl: null,
-        },
-        {
-          hwnd: '10006',
-          pid: 9120,
-          processName: 'WindowsTerminal',
-          exePath: 'C:\\Program Files\\WindowsApps\\WindowsTerminal\\wt.exe',
-          title: 'PowerShell 7 — ~/projects/liquid-desktop-studio',
-          isActive: false,
-          isMinimized: false,
-          iconDataUrl: null,
-        },
-        {
-          hwnd: '10007',
-          pid: 9124,
-          processName: 'WindowsTerminal',
-          exePath: 'C:\\Program Files\\WindowsApps\\WindowsTerminal\\wt.exe',
-          title: 'Ubuntu 24.04 WSL — nvim',
-          isActive: false,
-          isMinimized: false,
-          iconDataUrl: null,
-        },
-      ],
-    },
-  };
-}
+              {id === 'clockWeather' && (
+                <ClockWeatherWidget
+                  weather={weather ?? null}
+                  theme={widgetTheme}
+                  onRefreshWeather={onRefreshWeather}
+                  compactClockMode={compactClockMode}
+                  frozen={frozen}
+                />
+              )}
 
-function mapWidgetRectToImage(
-  widgetRect: { x: number; y: number; width: number; height: number },
-  workArea: { width: number; height: number },
-  imgWidth: number,
-  imgHeight: number,
-): { x: number; y: number; width: number; height: number } {
-  const waW = Math.max(1, workArea.width);
-  const waH = Math.max(1, workArea.height);
-  const scale = Math.max(waW / imgWidth, waH / imgHeight);
-  const renderedW = imgWidth * scale;
-  const renderedH = imgHeight * scale;
-  const offsetX = (renderedW - waW) / 2;
-  const offsetY = (renderedH - waH) / 2;
-
-  return {
-    x: Math.max(0, (widgetRect.x + offsetX) / scale),
-    y: Math.max(0, (widgetRect.y + offsetY) / scale),
-    width: Math.max(1, widgetRect.width / scale),
-    height: Math.max(1, widgetRect.height / scale),
-  };
-}
+              {id === 'studyFocus' && pomodoro && durations && todos && (
+                <StudyFocusWidget
+                  pomodoro={pomodoro}
+                  durations={durations}
+                  todos={todos}
+                  theme={widgetTheme}
+                  frozen={frozen}
+                  ecoMode={ecoMode}
+                  onUpdatePomodoro={onUpdatePomodoro}
+                  onUpdateTodos={onUpdateTodos}
+                  onInputFocusChange={onInputFocusChange}
+                />
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
 
 export interface DesktopViewProps {
   previewMode?: boolean;
@@ -453,8 +349,8 @@ export interface DesktopViewProps {
 
 /**
  * Transparent Desktop Studio Layer hosting the Living Atmosphere canvas, Horizon Audio visualizer,
- * borderless floating Hero Clock centerpiece, and all 4 Liquid Glass widgets with drag-snap,
- * memoized per-widget auto-contrast, decoupled audio subscription, and browser preview fallback.
+ * borderless floating Hero Clock centerpiece, and all 4 Liquid Glass widgets with GPU-translated
+ * drag-snap, memoized per-widget auto-contrast, decoupled audio subscription, and browser preview fallback.
  */
 export function DesktopView({ previewMode = false }: DesktopViewProps) {
   const isElectron = typeof window !== 'undefined' && Boolean(window.liquidAPI);
@@ -481,8 +377,14 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
     isElectron ? [] : initialDemo.telemetryHistory,
   );
   const [processes, setProcesses] = useState<ProcessInfo[]>(isElectron ? [] : DEMO_PROCESSES);
-  const [audioMeta, setAudioMeta] = useState<AudioSpectrumState | null>(
-    isElectron ? null : initialDemo.audio,
+  const [audioMeta, setAudioMeta] = useState<AudioMeta | null>(() =>
+    isElectron || !initialDemo.audio
+      ? null
+      : {
+          volume: initialDemo.audio.volume,
+          muted: initialDemo.audio.muted,
+          mode: initialDemo.audio.mode,
+        },
   );
   const [weather, setWeather] = useState<WeatherState | null>(
     isElectron ? null : initialDemo.weather,
@@ -526,28 +428,39 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
       ) {
         return prev;
       }
-      return data;
+      return { volume: data.volume, muted: data.muted, mode: data.mode };
     });
   }, []);
 
-  // Loaded wallpaper image for real-time auto-contrast luminance sampling
-  const [loadedWallpaperImg, setLoadedWallpaperImg] = useState<HTMLImageElement | null>(null);
+  // Tiny 64x36 offscreen canvas for low-memory per-widget luminance sampling (avoids retaining full 4K Image)
+  const [wallpaperSampleCanvas, setWallpaperSampleCanvas] = useState<HTMLCanvasElement | null>(null);
   const [globalLuminance, setGlobalLuminance] = useState<number>(0.68);
 
-  // Drag state
-  const [draggingWidget, setDraggingWidget] = useState<{
-    id: WidgetId;
-    pos: { x: number; y: number };
-  } | null>(null);
+  // GPU-accelerated drag state (only flips on drag start & end/cancel)
+  const [draggingId, setDraggingId] = useState<WidgetId | null>(null);
+  const widgetNodeMapRef = useRef<Map<WidgetId, HTMLDivElement>>(new Map());
   const dragSessionRef = useRef<{
     id: WidgetId;
+    pointerId: number;
     startX: number;
     startY: number;
     origX: number;
     origY: number;
     currentX: number;
     currentY: number;
+    dx: number;
+    dy: number;
+    rafId: number;
+    targetEl: HTMLDivElement | null;
   } | null>(null);
+
+  const registerWidgetNode = useCallback((id: WidgetId, el: HTMLDivElement | null) => {
+    if (el) {
+      widgetNodeMapRef.current.set(id, el);
+    } else {
+      widgetNodeMapRef.current.delete(id);
+    }
+  }, []);
 
   // Click-through tracking
   const hoveredSetRef = useRef<Set<WidgetId>>(new Set());
@@ -606,7 +519,11 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
       }
       if (initial.audio) {
         latestAudioRef.current = initial.audio;
-        setAudioMeta(initial.audio);
+        setAudioMeta({
+          volume: initial.audio.volume,
+          muted: initial.audio.muted,
+          mode: initial.audio.mode,
+        });
         audioListenersRef.current.forEach((cb) => cb(initial.audio!));
       }
       setWeather(initial.weather);
@@ -631,7 +548,19 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
       }),
       api.onWallpaper((wp) => setWallpaper(wp)),
       api.onWeather((w) => setWeather(w)),
-      api.onPomodoro((p) => setPomodoro(p)),
+      api.onPomodoro((p) =>
+        setPomodoro((prev) =>
+          prev.remainingSec === p.remainingSec &&
+          prev.running === p.running &&
+          prev.phase === p.phase &&
+          prev.completedToday === p.completedToday &&
+          prev.activeTaskId === p.activeTaskId &&
+          prev.totalSec === p.totalSec &&
+          prev.completedDate === p.completedDate
+            ? prev
+            : p,
+        ),
+      ),
       api.onRuntime((nextRuntime) => setRuntime(nextRuntime)),
       api.onToast((toast) => setExternalToast(toast)),
       api.onOpenSettings(() => setForceOpenSettingsSignal((n) => n + 1)),
@@ -652,12 +581,21 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
       onBattery: false,
       batteryPercent: telemetry?.batteryPercent ?? null,
     });
-    setRuntime((prev) => ({
-      ...prev,
-      effectivePerformanceMode: resolved.effectivePerformanceMode,
-      frozen: resolved.frozen,
-      studioEnabled: config.eco.studioEnabled,
-    }));
+    setRuntime((prev) => {
+      if (
+        prev.effectivePerformanceMode === resolved.effectivePerformanceMode &&
+        prev.frozen === resolved.frozen &&
+        prev.studioEnabled === config.eco.studioEnabled
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        effectivePerformanceMode: resolved.effectivePerformanceMode,
+        frozen: resolved.frozen,
+        studioEnabled: config.eco.studioEnabled,
+      };
+    });
   }, [isElectron, config.eco, telemetry?.batteryPercent]);
 
   // Browser preview resize responsiveness
@@ -765,30 +703,55 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
     };
   }, [media?.dominantColorHex, media?.thumbnailBase64]);
 
-  // Load wallpaper into HTMLImageElement for offscreen luminance sampling
+  // Load downscaled wallpaper thumbnail into a tiny 64x36 offscreen canvas for luminance sampling
   useEffect(() => {
     if (!wallpaper?.url) {
-      setLoadedWallpaperImg(null);
+      setWallpaperSampleCanvas(null);
       return;
     }
     let cancelled = false;
+    const thumbUrl = wallpaper.blurredUrlBase
+      ? buildRustBlurredWallpaperUrl(
+          wallpaper.url,
+          2,
+          320,
+          180,
+          wallpaper.style,
+          wallpaper.blurredUrlBase,
+        )
+      : null;
+    const primarySrc = thumbUrl || wallpaper.url;
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
       if (cancelled) return;
-      setLoadedWallpaperImg(img);
       setGlobalLuminance(sampleImageLuminance(img));
+      if (typeof document !== 'undefined') {
+        const sampleCanvas = document.createElement('canvas');
+        sampleCanvas.width = 64;
+        sampleCanvas.height = 36;
+        const ctx = sampleCanvas.getContext('2d', { willReadFrequently: true });
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, 64, 36);
+          setWallpaperSampleCanvas(sampleCanvas);
+          return;
+        }
+      }
+      setWallpaperSampleCanvas(null);
     };
     img.onerror = () => {
-      if (!cancelled) {
-        setLoadedWallpaperImg(null);
+      if (cancelled) return;
+      if (img.src !== wallpaper.url) {
+        img.src = wallpaper.url;
+        return;
       }
+      setWallpaperSampleCanvas(null);
     };
-    img.src = wallpaper.url;
+    img.src = primarySrc;
     return () => {
       cancelled = true;
     };
-  }, [wallpaper?.url]);
+  }, [wallpaper?.url, wallpaper?.blurredUrlBase, wallpaper?.style]);
 
   const displayKey = String(activeDisplay.id);
   const workArea = activeDisplay.workArea;
@@ -798,6 +761,20 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
     () => getDisplayUiScale(workArea.width, workArea.height),
     [workArea.width, workArea.height],
   );
+
+  const rawMonitorSize = useMemo(
+    () => ({ width: monitorBounds.width, height: monitorBounds.height }),
+    [monitorBounds.width, monitorBounds.height],
+  );
+
+  const scaledMonitorSize = useMemo(
+    () => ({
+      width: monitorBounds.width / uiScale,
+      height: monitorBounds.height / uiScale,
+    }),
+    [monitorBounds.width, monitorBounds.height, uiScale],
+  );
+
   const islandScale = useMemo(
     () => getIslandUiScale(workArea.width, workArea.height),
     [workArea.width, workArea.height],
@@ -819,34 +796,33 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
   }, [config.layoutsByDisplay, displayKey, fallbackLayout]);
 
   const globalTheme = useMemo<ResolvedTheme>(
-    () => resolveAutoTheme(globalLuminance, config.themeMode),
+    () => resolveAutoTheme(globalLuminance, config.themeMode, 0.38),
     [globalLuminance, config.themeMode],
   );
 
-  // Memoized per-widget theme map including heroClock (never recomputed during drag/audio/telemetry frames)
+  // Memoized per-widget theme map with perceptual threshold (0.38 for glass, 0.34 for borderless HeroClock)
   const widgetThemes = useMemo<Record<WidgetId, ResolvedTheme>>(() => {
-    const fallback = resolveAutoTheme(globalLuminance, config.themeMode);
+    const glassFallback = resolveAutoTheme(globalLuminance, config.themeMode, 0.38);
+    const heroFallback = resolveAutoTheme(globalLuminance, config.themeMode, 0.34);
     const result: Record<WidgetId, ResolvedTheme> = {
-      spotify: fallback,
-      telemetry: fallback,
-      clockWeather: fallback,
-      studyFocus: fallback,
-      heroClock: fallback,
+      spotify: glassFallback,
+      telemetry: glassFallback,
+      clockWeather: glassFallback,
+      studyFocus: glassFallback,
+      heroClock: heroFallback,
     };
-    if (config.themeMode !== 'auto' || !loadedWallpaperImg) {
+    if (config.themeMode !== 'auto' || !wallpaperSampleCanvas) {
       return result;
     }
-    const imgW = loadedWallpaperImg.naturalWidth || loadedWallpaperImg.width;
-    const imgH = loadedWallpaperImg.naturalHeight || loadedWallpaperImg.height;
-    if (!imgW || !imgH) {
-      return result;
-    }
+    const imgW = wallpaperSampleCanvas.width;
+    const imgH = wallpaperSampleCanvas.height;
+    const wpStyle = wallpaper?.style ?? 'fill';
     for (const id of WIDGET_IDS) {
       const saved = baseLayout[id];
       if (!saved) continue;
       const scaledDim = getScaledWidgetDimensions(id, uiScale);
       const clamped = clampPosition(saved, scaledDim, workArea, 16);
-      const mapped = mapWidgetRectToImage(
+      const mapped = mapScreenRectToWallpaperImage(
         {
           x: clamped.x + (workArea.x - monitorBounds.x),
           y: clamped.y + (workArea.y - monitorBounds.y),
@@ -856,22 +832,39 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
         monitorBounds,
         imgW,
         imgH,
+        wpStyle,
       );
-      result[id] = resolveAutoTheme(sampleImageLuminance(loadedWallpaperImg, mapped), config.themeMode);
+      const threshold = id === 'heroClock' ? 0.34 : 0.38;
+      result[id] = resolveAutoTheme(
+        sampleImageLuminance(wallpaperSampleCanvas, mapped),
+        config.themeMode,
+        threshold,
+      );
     }
     return result;
-  }, [config.themeMode, loadedWallpaperImg, globalLuminance, baseLayout, workArea, monitorBounds, uiScale]);
+  }, [
+    config.themeMode,
+    wallpaperSampleCanvas,
+    wallpaper?.style,
+    globalLuminance,
+    baseLayout,
+    workArea,
+    monitorBounds,
+    uiScale,
+  ]);
+
+  const clampedPositions = useMemo(() => {
+    const out = {} as Record<WidgetId, WidgetPosition>;
+    for (const id of WIDGET_IDS) {
+      const saved = baseLayout[id] ?? fallbackLayout[id];
+      out[id] = clampPosition(saved, getScaledWidgetDimensions(id, uiScale), workArea, 16);
+    }
+    return out;
+  }, [baseLayout, fallbackLayout, workArea, uiScale]);
 
   const getWidgetPosition = useCallback(
-    (id: WidgetId): WidgetPosition => {
-      const saved = baseLayout[id] ?? fallbackLayout[id];
-      const clamped = clampPosition(saved, getScaledWidgetDimensions(id, uiScale), workArea, 16);
-      if (draggingWidget && draggingWidget.id === id) {
-        return { ...clamped, x: draggingWidget.pos.x, y: draggingWidget.pos.y };
-      }
-      return clamped;
-    },
-    [baseLayout, fallbackLayout, workArea, draggingWidget, uiScale],
+    (id: WidgetId): WidgetPosition => clampedPositions[id],
+    [clampedPositions],
   );
 
   // Report interactive hit-test rectangles to Rust WebView2 coordinator
@@ -887,7 +880,7 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
       let rects: InteractiveRect[];
       if (!runtime.studioEnabled) {
         rects = [];
-      } else if (draggingWidget !== null || dragSessionRef.current !== null || inputFocused) {
+      } else if (draggingId !== null || dragSessionRef.current !== null || inputFocused) {
         const vw = Math.max(1, Math.round(window.innerWidth || workArea.width || 1920));
         const vh = Math.max(1, Math.round(window.innerHeight || workArea.height || 1080));
         rects = [{ x: 0, y: 0, width: vw, height: vh }];
@@ -895,7 +888,7 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
         const pad = 6;
         rects = [];
         for (const id of WIDGET_IDS) {
-          const pos = getWidgetPosition(id);
+          const pos = clampedPositions[id];
           if (!pos.visible) continue;
           const scaledDim = getScaledWidgetDimensions(id, uiScale);
           const x = Math.max(0, Math.round(pos.x - pad));
@@ -926,9 +919,9 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
   }, [
     previewMode,
     runtime.studioEnabled,
-    draggingWidget,
+    draggingId,
     inputFocused,
-    getWidgetPosition,
+    clampedPositions,
     uiScale,
     workArea.width,
     workArea.height,
@@ -939,11 +932,8 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
 
   const islandTheme = useMemo((): ResolvedTheme => {
     if (config.themeMode !== 'auto') return config.themeMode;
-    if (!loadedWallpaperImg) return resolveAutoTheme(globalLuminance, config.themeMode);
-    const imgW = loadedWallpaperImg.naturalWidth || loadedWallpaperImg.width;
-    const imgH = loadedWallpaperImg.naturalHeight || loadedWallpaperImg.height;
-    if (!imgW || !imgH) return resolveAutoTheme(globalLuminance, config.themeMode);
-    const mapped = mapWidgetRectToImage(
+    if (!wallpaperSampleCanvas) return resolveAutoTheme(globalLuminance, config.themeMode, 0.38);
+    const mapped = mapScreenRectToWallpaperImage(
       {
         x: Math.max(0, workArea.width / 2 - 180),
         y: 6,
@@ -951,11 +941,23 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
         height: 48,
       },
       monitorBounds,
-      imgW,
-      imgH,
+      wallpaperSampleCanvas.width,
+      wallpaperSampleCanvas.height,
+      wallpaper?.style ?? 'fill',
     );
-    return resolveAutoTheme(sampleImageLuminance(loadedWallpaperImg, mapped), config.themeMode);
-  }, [config.themeMode, loadedWallpaperImg, globalLuminance, workArea.width, monitorBounds]);
+    return resolveAutoTheme(
+      sampleImageLuminance(wallpaperSampleCanvas, mapped),
+      config.themeMode,
+      0.38,
+    );
+  }, [
+    config.themeMode,
+    wallpaperSampleCanvas,
+    wallpaper?.style,
+    globalLuminance,
+    workArea.width,
+    monitorBounds,
+  ]);
 
   // Action handlers (live IPC or local demo fallback)
   const handleUpdateConfig = useCallback((patch: Partial<AppConfig>) => {
@@ -1366,10 +1368,55 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
     [getWidgetPosition, displayKey, baseLayout],
   );
 
-  // Pointer-capture drag handlers
+  const handleWidgetEnter = useCallback(
+    (id: WidgetId) => {
+      hoveredSetRef.current.add(id);
+      syncIgnoreMouse();
+    },
+    [syncIgnoreMouse],
+  );
+
+  const handleWidgetLeave = useCallback(
+    (id: WidgetId) => {
+      hoveredSetRef.current.delete(id);
+      syncIgnoreMouse();
+    },
+    [syncIgnoreMouse],
+  );
+
+  const cancelActiveDrag = useCallback(() => {
+    const session = dragSessionRef.current;
+    if (!session) return;
+    if (session.rafId) {
+      window.cancelAnimationFrame(session.rafId);
+    }
+    const node = widgetNodeMapRef.current.get(session.id);
+    if (node) {
+      node.style.removeProperty('transform');
+    }
+    if (session.targetEl && session.targetEl.hasPointerCapture?.(session.pointerId)) {
+      session.targetEl.releasePointerCapture(session.pointerId);
+    }
+    dragSessionRef.current = null;
+    setDraggingId(null);
+    syncIgnoreMouse();
+  }, [syncIgnoreMouse]);
+
+  useEffect(() => {
+    if (!draggingId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        cancelActiveDrag();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [draggingId, cancelActiveDrag]);
+
+  // GPU-accelerated pointer-capture drag handlers (rAF + translate3d, zero 240Hz React re-renders)
   const beginDrag = useCallback(
     (id: WidgetId, e: React.PointerEvent<HTMLDivElement>) => {
-      if (config.layoutLocked || e.button !== 0) return;
+      if (configRef.current.layoutLocked || e.button !== 0) return;
       const target = e.target as HTMLElement | null;
       if (
         target?.closest(
@@ -1383,17 +1430,22 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
       e.currentTarget.setPointerCapture(e.pointerId);
       dragSessionRef.current = {
         id,
+        pointerId: e.pointerId,
         startX: e.clientX,
         startY: e.clientY,
         origX: pos.x,
         origY: pos.y,
         currentX: pos.x,
         currentY: pos.y,
+        dx: 0,
+        dy: 0,
+        rafId: 0,
+        targetEl: e.currentTarget,
       };
-      setDraggingWidget({ id, pos: { x: pos.x, y: pos.y } });
+      setDraggingId(id);
       syncIgnoreMouse();
     },
-    [config.layoutLocked, getWidgetPosition, syncIgnoreMouse],
+    [getWidgetPosition, syncIgnoreMouse],
   );
 
   const moveDrag = useCallback(
@@ -1407,7 +1459,20 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
       const clamped = clampPosition(raw, getScaledWidgetDimensions(id, uiScale), workArea, 16);
       session.currentX = clamped.x;
       session.currentY = clamped.y;
-      setDraggingWidget({ id, pos: { x: clamped.x, y: clamped.y } });
+      session.dx = clamped.x - session.origX;
+      session.dy = clamped.y - session.origY;
+
+      if (!session.rafId) {
+        session.rafId = window.requestAnimationFrame(() => {
+          const active = dragSessionRef.current;
+          if (!active || active.id !== id) return;
+          active.rafId = 0;
+          const node = widgetNodeMapRef.current.get(id);
+          if (node) {
+            node.style.transform = `translate3d(${active.dx}px, ${active.dy}px, 0)`;
+          }
+        });
+      }
     },
     [workArea, uiScale],
   );
@@ -1416,6 +1481,13 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
     (id: WidgetId, e: React.PointerEvent<HTMLDivElement>) => {
       const session = dragSessionRef.current;
       if (!session || session.id !== id) return;
+      if (session.rafId) {
+        window.cancelAnimationFrame(session.rafId);
+      }
+      const node = widgetNodeMapRef.current.get(id);
+      if (node) {
+        node.style.removeProperty('transform');
+      }
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
@@ -1426,7 +1498,7 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
         16,
       );
       dragSessionRef.current = null;
-      setDraggingWidget(null);
+      setDraggingId(null);
       syncIgnoreMouse();
 
       setConfig((prev) => ({
@@ -1449,9 +1521,22 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
     [workArea, displayKey, baseLayout, syncIgnoreMouse, uiScale],
   );
 
+  const cancelDrag = useCallback(
+    (id: WidgetId, e: React.PointerEvent<HTMLDivElement>) => {
+      const session = dragSessionRef.current;
+      if (!session || session.id !== id) return;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      cancelActiveDrag();
+    },
+    [cancelActiveDrag],
+  );
+
   const showBackdrop = previewMode || !isElectron;
   const dockEnabled = config.dock.enabled && config.dock.mode !== 'hidden';
   const heroClockVisible = Boolean(baseLayout.heroClock?.visible);
+  const isMediaPlaying = media?.status === 'Playing';
 
   return (
     <div
@@ -1480,8 +1565,9 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
             atmosphere={config.atmosphere}
             runtime={runtime}
             weather={weather}
-            media={media}
-            pomodoro={pomodoro}
+            isPlaying={isMediaPlaying}
+            pomodoroRunning={pomodoro.running}
+            pomodoroPhase={pomodoro.phase}
             ambientColor={ambientColor}
             theme={globalTheme}
           />
@@ -1489,7 +1575,7 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
           <HorizonAudioVisualizer
             horizonAudio={config.horizonAudio}
             runtime={runtime}
-            media={media}
+            isPlaying={isMediaPlaying}
             subscribeAudio={subscribeAudio}
             ambientColor={ambientColor}
             theme={globalTheme}
@@ -1498,138 +1584,68 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
 
           {/* Render all 5 visible Desktop widgets */}
           {WIDGET_IDS.map((id) => {
-            const pos = getWidgetPosition(id);
+            const pos = clampedPositions[id];
             if (!pos.visible) return null;
             const dim = WIDGET_DIMENSIONS[id];
             const scaledDim = getScaledWidgetDimensions(id, uiScale);
-            const widgetTheme = widgetThemes[id];
-            const slicePos = {
-              x: pos.x + (workArea.x - monitorBounds.x),
-              y: pos.y + (workArea.y - monitorBounds.y),
-            };
-            const isDragging = draggingWidget?.id === id;
+            const sliceX = pos.x + (workArea.x - monitorBounds.x);
+            const sliceY = pos.y + (workArea.y - monitorBounds.y);
 
             return (
-              <div
+              <DesktopWidgetContainer
                 key={id}
-                style={{
-                  position: 'absolute',
-                  left: pos.x,
-                  top: pos.y,
-                  width: scaledDim.width,
-                  height: scaledDim.height,
-                  zIndex: isDragging ? 30 : 10,
-                  cursor: config.layoutLocked ? 'default' : isDragging ? 'grabbing' : 'grab',
-                }}
-              >
-                <div
-                  style={{
-                    width: dim.width,
-                    height: dim.height,
-                    transform: uiScale === 1 ? undefined : `scale(${uiScale})`,
-                    transformOrigin: 'top left',
-                  }}
-                >
-                  {id === 'heroClock' ? (
-                    <div
-                      className="w-full h-full"
-                      onPointerEnter={() => {
-                        hoveredSetRef.current.add(id);
-                        syncIgnoreMouse();
-                      }}
-                      onPointerLeave={() => {
-                        hoveredSetRef.current.delete(id);
-                        syncIgnoreMouse();
-                      }}
-                      onPointerDown={(e) => beginDrag(id, e)}
-                      onPointerMove={(e) => moveDrag(id, e)}
-                      onPointerUp={(e) => endDrag(id, e)}
-                      onPointerCancel={(e) => endDrag(id, e)}
-                    >
-                      <HeroClockWidget
-                        heroClock={config.heroClock}
-                        theme={widgetTheme}
-                        locked={config.layoutLocked}
-                        onUpdateHeroClock={handleUpdateHeroClock}
-                        onInputFocusChange={handleInputFocusChange}
-                      />
-                    </div>
-                  ) : (
-                    <LiquidGlassSurface
-                      theme={widgetTheme}
-                      wallpaperUrl={wallpaper?.url ?? null}
-                      wallpaperStyle={wallpaper?.style ?? 'fill'}
-                      position={{ x: slicePos.x / uiScale, y: slicePos.y / uiScale }}
-                      monitorSize={{
-                        width: monitorBounds.width / uiScale,
-                        height: monitorBounds.height / uiScale,
-                      }}
-                      blur={config.glassBlur}
-                      refraction={config.glassRefraction}
-                      opacity={config.glassOpacity}
-                      ambientColor={id === 'spotify' ? ambientColor : null}
-                      locked={config.layoutLocked}
-                      className="w-full h-full"
-                      onPointerEnter={() => {
-                        hoveredSetRef.current.add(id);
-                        syncIgnoreMouse();
-                      }}
-                      onPointerLeave={() => {
-                        hoveredSetRef.current.delete(id);
-                        syncIgnoreMouse();
-                      }}
-                      onPointerDown={(e) => beginDrag(id, e)}
-                      onPointerMove={(e) => moveDrag(id, e)}
-                      onPointerUp={(e) => endDrag(id, e)}
-                      onPointerCancel={(e) => endDrag(id, e)}
-                    >
-                      {id === 'spotify' && (
-                        <SpotifyWidget
-                          media={media}
-                          audio={audioMeta}
-                          subscribeAudio={subscribeAudio}
-                          theme={widgetTheme}
-                          ambientColor={ambientColor}
-                          onMediaAction={handleMediaAction}
-                          onSetVolume={handleSetVolume}
-                          onOpenSpotify={handleOpenSpotify}
-                        />
-                      )}
-
-                      {id === 'telemetry' && (
-                        <TelemetryWidget
-                          telemetry={telemetry}
-                          history={telemetryHistory}
-                          processes={processes}
-                          theme={widgetTheme}
-                          onRequestProcesses={handleRequestProcesses}
-                        />
-                      )}
-
-                      {id === 'clockWeather' && (
-                        <ClockWeatherWidget
-                          weather={weather}
-                          theme={widgetTheme}
-                          onRefreshWeather={handleRefreshWeather}
-                          compactClockMode={heroClockVisible}
-                        />
-                      )}
-
-                      {id === 'studyFocus' && (
-                        <StudyFocusWidget
-                          pomodoro={pomodoro}
-                          durations={config.pomodoroDurations}
-                          todos={config.todos}
-                          theme={widgetTheme}
-                          onUpdatePomodoro={handleUpdatePomodoro}
-                          onUpdateTodos={handleUpdateTodos}
-                          onInputFocusChange={handleInputFocusChange}
-                        />
-                      )}
-                    </LiquidGlassSurface>
-                  )}
-                </div>
-              </div>
+                id={id}
+                pos={pos}
+                scaledWidth={scaledDim.width}
+                scaledHeight={scaledDim.height}
+                baseWidth={dim.width}
+                baseHeight={dim.height}
+                uiScale={uiScale}
+                sliceX={sliceX}
+                sliceY={sliceY}
+                widgetTheme={widgetThemes[id]}
+                isDragging={draggingId === id}
+                layoutLocked={config.layoutLocked}
+                frozen={runtime.frozen}
+                ecoMode={runtime.effectivePerformanceMode}
+                wallpaperUrl={wallpaper?.url ?? null}
+                blurredUrlBase={wallpaper?.blurredUrlBase ?? null}
+                wallpaperStyle={wallpaper?.style ?? 'fill'}
+                scaledMonitorSize={scaledMonitorSize}
+                rawMonitorSize={rawMonitorSize}
+                glassBlur={config.glassBlur}
+                glassRefraction={config.glassRefraction}
+                glassOpacity={config.glassOpacity}
+                ambientColor={id === 'spotify' ? ambientColor : null}
+                heroClock={id === 'heroClock' ? config.heroClock : undefined}
+                media={id === 'spotify' ? media : undefined}
+                audioMeta={id === 'spotify' ? audioMeta : undefined}
+                subscribeAudio={id === 'spotify' ? subscribeAudio : undefined}
+                telemetry={id === 'telemetry' ? telemetry : undefined}
+                telemetryHistory={id === 'telemetry' ? telemetryHistory : undefined}
+                processes={id === 'telemetry' ? processes : undefined}
+                weather={id === 'clockWeather' ? weather : undefined}
+                compactClockMode={id === 'clockWeather' ? heroClockVisible : undefined}
+                pomodoro={id === 'studyFocus' ? pomodoro : undefined}
+                durations={id === 'studyFocus' ? config.pomodoroDurations : undefined}
+                todos={id === 'studyFocus' ? config.todos : undefined}
+                onRegisterNode={registerWidgetNode}
+                onWidgetEnter={handleWidgetEnter}
+                onWidgetLeave={handleWidgetLeave}
+                onDragBegin={beginDrag}
+                onDragMove={moveDrag}
+                onDragEnd={endDrag}
+                onDragCancel={cancelDrag}
+                onUpdateHeroClock={handleUpdateHeroClock}
+                onInputFocusChange={handleInputFocusChange}
+                onMediaAction={handleMediaAction}
+                onSetVolume={handleSetVolume}
+                onOpenSpotify={handleOpenSpotify}
+                onRequestProcesses={handleRequestProcesses}
+                onRefreshWeather={handleRefreshWeather}
+                onUpdatePomodoro={handleUpdatePomodoro}
+                onUpdateTodos={handleUpdateTodos}
+              />
             );
           })}
         </>

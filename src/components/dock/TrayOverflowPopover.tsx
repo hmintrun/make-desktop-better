@@ -186,7 +186,7 @@ export const TrayOverflowPopover = React.memo(function TrayOverflowPopover({
       />
 
       {/* Header bar */}
-      <div className="relative z-10 flex items-center justify-between gap-2">
+      <div className="relative z-10 flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-1.5 min-w-0">
           <span className="text-[12px] font-semibold tracking-[-0.01em] truncate">
             Ứng dụng nền
@@ -257,7 +257,7 @@ export const TrayOverflowPopover = React.memo(function TrayOverflowPopover({
       {/* Inline fallback action bar when right-clicking a registry/process-only icon */}
       {fallbackMenuItem && (
         <div
-          className={`relative z-10 flex items-center justify-between gap-2 rounded-[11px] border px-2 py-1.5 text-[11px] ${wellClass}`}
+          className={`relative z-10 shrink-0 flex items-center justify-between gap-2 rounded-[11px] border px-2 py-1.5 text-[11px] ${wellClass}`}
         >
           <span className="truncate font-medium">
             {fallbackMenuItem.title || fallbackMenuItem.processName}
@@ -282,7 +282,7 @@ export const TrayOverflowPopover = React.memo(function TrayOverflowPopover({
       )}
 
       {/* Icon grid */}
-      <div className="relative z-10 max-h-[126px] overflow-y-auto pr-0.5">
+      <div className="relative z-10 min-h-0 flex-1 overflow-y-auto pr-0.5 liquid-scroll">
         {visibleItems.length === 0 ? (
           <div
             className={`rounded-[12px] border px-3 py-4 text-center text-[11px] ${wellClass} ${mutedTextClass}`}
@@ -384,7 +384,7 @@ export const TrayOverflowPopover = React.memo(function TrayOverflowPopover({
 
       {/* Tooltip & interaction hint footer */}
       <div
-        className={`relative z-10 min-h-[30px] rounded-[11px] border px-2.5 py-1 flex flex-col justify-center ${wellClass}`}
+        className={`relative z-10 shrink-0 min-h-[30px] rounded-[11px] border px-2.5 py-1 flex flex-col justify-center ${wellClass}`}
       >
         {activeItem ? (
           <>
@@ -392,7 +392,7 @@ export const TrayOverflowPopover = React.memo(function TrayOverflowPopover({
               {activeItem.title || activeItem.processName}
             </span>
             {activeItem.tooltip && activeItem.tooltip !== activeItem.title && (
-              <span className={`text-[9.5px] leading-tight truncate ${mutedTextClass}`}>
+              <span className={`text-[10px] leading-tight truncate ${mutedTextClass}`}>
                 {activeItem.tooltip}
               </span>
             )}

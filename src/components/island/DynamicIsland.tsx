@@ -62,7 +62,11 @@ import { shortenCpuName } from '../widgets/TelemetryWidget';
 export interface DynamicIslandProps {
   media: MediaState | null;
   telemetry: TelemetryState | null;
-  audio?: AudioSpectrumState | Pick<AudioSpectrumState, 'volume' | 'muted'> | null;
+  audio?:
+    | AudioSpectrumState
+    | Pick<AudioSpectrumState, 'volume' | 'muted' | 'mode'>
+    | Pick<AudioSpectrumState, 'volume' | 'muted'>
+    | null;
   subscribeAudio?: (cb: (data: AudioSpectrumState) => void) => () => void;
   pomodoro: PomodoroState;
   config: AppConfig;
@@ -90,6 +94,7 @@ export interface DynamicIslandProps {
   onToggleEco?: () => void;
   onHoverInteractive: (active: boolean) => void;
   onExpandedChange?: (expanded: boolean) => void;
+  onPulseInteractiveChange?: (active: boolean) => void;
 }
 
 type IslandTab = 'music' | 'system' | 'focus' | 'settings';
@@ -130,7 +135,7 @@ const SPRING = {
 const MINI_BAR_INDICES = [1, 4, 7, 10, 13];
 
 /** 5 live mini audio bars updating DOM transform directly via subscribeAudio with zero React re-renders. */
-function MiniAudioBars({
+const MiniAudioBars = React.memo(function MiniAudioBars({
   bands,
   subscribeAudio,
   accentColor,
@@ -156,8 +161,10 @@ function MiniAudioBars({
   }, []);
 
   useEffect(() => {
-    applyBands(bands);
-  }, [bands, applyBands]);
+    if (!subscribeAudio) {
+      applyBands(bands);
+    }
+  }, [bands, subscribeAudio, applyBands]);
 
   useEffect(() => {
     if (!subscribeAudio) return;
@@ -187,7 +194,7 @@ function MiniAudioBars({
       ))}
     </div>
   );
-}
+});
 
 /** Apple Liquid Glass Dynamic Island centered inside the 520x380 overlay window. */
 export const DynamicIsland = React.memo(function DynamicIsland({
@@ -221,6 +228,7 @@ export const DynamicIsland = React.memo(function DynamicIsland({
   onToggleEco,
   onHoverInteractive,
   onExpandedChange,
+  onPulseInteractiveChange,
 }: DynamicIslandProps) {
   const [expanded, setExpanded] = useState(false);
   const [activeTab, setActiveTab] = useState<IslandTab>('music');
@@ -568,6 +576,17 @@ export const DynamicIsland = React.memo(function DynamicIsland({
           ? 'pulse'
           : 'compact';
 
+  const isPulseInteractive = islandMode === 'pulse';
+  useEffect(() => {
+    onPulseInteractiveChange?.(isPulseInteractive);
+  }, [isPulseInteractive, onPulseInteractiveChange]);
+
+  useEffect(() => {
+    return () => {
+      onPulseInteractiveChange?.(false);
+    };
+  }, [onPulseInteractiveChange]);
+
   const targetDims =
     islandMode === 'expanded'
       ? {
@@ -668,10 +687,10 @@ export const DynamicIsland = React.memo(function DynamicIsland({
       : 0;
 
   const tabs: { id: IslandTab; label: string; icon: React.ReactNode }[] = [
-    { id: 'music', label: 'Music', icon: <Music2 className="w-3.5 h-3.5" /> },
-    { id: 'system', label: 'System', icon: <Cpu className="w-3.5 h-3.5" /> },
-    { id: 'focus', label: 'Focus', icon: <Target className="w-3.5 h-3.5" /> },
-    { id: 'settings', label: 'Settings', icon: <Settings className="w-3.5 h-3.5" /> },
+    { id: 'music', label: 'Nhạc', icon: <Music2 className="w-3.5 h-3.5" /> },
+    { id: 'system', label: 'Tài nguyên', icon: <Cpu className="w-3.5 h-3.5" /> },
+    { id: 'focus', label: 'Tập trung', icon: <Target className="w-3.5 h-3.5" /> },
+    { id: 'settings', label: 'Cài đặt', icon: <Settings className="w-3.5 h-3.5" /> },
   ];
 
   const isNonInteractive = islandMode === 'hidden' || (islandMode === 'tucked' && isElectron);
@@ -690,6 +709,7 @@ export const DynamicIsland = React.memo(function DynamicIsland({
       )}
 
       <motion.div
+        data-island-surface="true"
         initial={false}
         animate={targetDims}
         transition={SPRING}
@@ -992,6 +1012,8 @@ export const DynamicIsland = React.memo(function DynamicIsland({
               {/* Top Glass Tab Bar */}
               <div className="px-3 pt-2.5 pb-1.5 flex items-center justify-between gap-2">
                 <div
+                  role="tablist"
+                  aria-label="Chế độ Dynamic Island"
                   className={`flex items-center gap-1 p-0.5 rounded-full border ${
                     isLight ? 'bg-white/40 border-white/70' : 'bg-white/6 border-white/14'
                   }`}
@@ -1002,6 +1024,8 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                       <button
                         key={tab.id}
                         type="button"
+                        role="tab"
+                        aria-selected={active}
                         onClick={() => setActiveTab(tab.id)}
                         className={`relative px-2.5 py-1 rounded-full text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
                           active
@@ -1084,6 +1108,7 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                             thumbnailBase64={media?.thumbnailBase64 ?? null}
                             title={media?.title ?? 'Spotify'}
                             isPlaying={Boolean(isPlaying)}
+                            animateSpin={Boolean(isPlaying) && !runtime?.frozen && !isEcoUltraLight}
                             mode={artMode}
                             onToggleMode={() => setArtMode((m) => (m === 'card' ? 'vinyl' : 'card'))}
                             size={50}
@@ -1093,7 +1118,7 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                           <div className="flex-1 min-w-0">
                             <MarqueeTitle
                               text={media?.title || 'Không rõ bài hát'}
-                              active={Boolean(isPlaying)}
+                              active={Boolean(isPlaying) && !runtime?.frozen && !isEcoUltraLight}
                               className="text-[13.5px] font-semibold leading-tight"
                             />
                             <p className={`text-[11.5px] truncate ${textSecondary}`}>
@@ -1107,6 +1132,7 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                           bands={audio && 'bands' in audio ? audio.bands : undefined}
                           subscribeAudio={subscribeAudio}
                           isPlaying={Boolean(isPlaying)}
+                          frozen={Boolean(runtime?.frozen) || isEcoUltraLight}
                           accentColor={ambientColor}
                           theme={theme}
                           height={34}
@@ -1121,6 +1147,12 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                           </span>
                           <div
                             ref={seekBarRef}
+                            role="slider"
+                            tabIndex={0}
+                            aria-label="Tiến độ bài hát"
+                            aria-valuemin={0}
+                            aria-valuemax={Math.round(durationSec)}
+                            aria-valuenow={Math.round(displayPosSec)}
                             onPointerDown={(e) => {
                               if (!durationSec) return;
                               draggingRef.current = true;
@@ -1146,7 +1178,32 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                                 e.currentTarget.releasePointerCapture(e.pointerId);
                               }
                             }}
-                            className="flex-1 h-3 flex items-center cursor-pointer touch-none"
+                            onPointerCancel={(e) => {
+                              setSeekFraction(null);
+                              draggingRef.current = false;
+                              syncInteractive();
+                              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                                e.currentTarget.releasePointerCapture(e.pointerId);
+                              }
+                            }}
+                            onLostPointerCapture={() => {
+                              setSeekFraction(null);
+                              draggingRef.current = false;
+                              syncInteractive();
+                            }}
+                            onKeyDown={(e) => {
+                              if (!durationSec) return;
+                              if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+                                e.preventDefault();
+                                const next = Math.min(durationSec, displayPosSec + durationSec * 0.05);
+                                onMediaAction('seek', Number(next.toFixed(2)));
+                              } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+                                e.preventDefault();
+                                const next = Math.max(0, displayPosSec - durationSec * 0.05);
+                                onMediaAction('seek', Number(next.toFixed(2)));
+                              }
+                            }}
+                            className="flex-1 h-3 flex items-center cursor-pointer touch-none focus-visible:outline-2 focus-visible:outline-sky-500 rounded-full"
                           >
                             <div
                               className={`w-full h-1.5 rounded-full overflow-hidden ${
@@ -1220,6 +1277,12 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                             </button>
                             <div
                               ref={volBarRef}
+                              role="slider"
+                              tabIndex={0}
+                              aria-label="Âm lượng"
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                              aria-valuenow={Math.round((isMuted ? 0 : volumeLevel) * 100)}
                               onPointerDown={(e) => {
                                 draggingRef.current = true;
                                 syncInteractive(true);
@@ -1237,7 +1300,30 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                                   e.currentTarget.releasePointerCapture(e.pointerId);
                                 }
                               }}
-                              className="w-20 h-3 flex items-center cursor-pointer touch-none"
+                              onPointerCancel={(e) => {
+                                draggingRef.current = false;
+                                syncInteractive();
+                                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                                  e.currentTarget.releasePointerCapture(e.pointerId);
+                                }
+                              }}
+                              onLostPointerCapture={() => {
+                                draggingRef.current = false;
+                                syncInteractive();
+                              }}
+                              onKeyDown={(e) => {
+                                const base = isMuted ? 0 : volumeLevel;
+                                if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+                                  e.preventDefault();
+                                  const next = Math.min(1, Math.round((base + 0.05) * 100) / 100);
+                                  onSetVolume(next, next === 0);
+                                } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+                                  e.preventDefault();
+                                  const next = Math.max(0, Math.round((base - 0.05) * 100) / 100);
+                                  onSetVolume(next, next === 0);
+                                }
+                              }}
+                              className="w-20 h-3 flex items-center cursor-pointer touch-none focus-visible:outline-2 focus-visible:outline-sky-500 rounded-full"
                             >
                               <div
                                 className={`w-full h-1 rounded-full overflow-hidden ${

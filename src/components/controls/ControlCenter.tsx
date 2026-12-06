@@ -13,9 +13,11 @@ import {
   Leaf,
   Lock,
   MapPin,
+  Minus,
   Monitor,
   PanelBottom,
   PanelTop,
+  Plus,
   Power,
   RotateCcw,
   Search,
@@ -115,7 +117,7 @@ const HORIZON_STYLES: { id: HorizonAudioConfig['style']; label: string }[] = [
 ];
 
 const DOCK_MODES: { id: DockMode; label: string }[] = [
-  { id: 'smart', label: 'Smart Auto-Hide' },
+  { id: 'smart', label: 'Tự ẩn thông minh' },
   { id: 'always', label: 'Luôn nổi' },
   { id: 'desktop', label: 'Chỉ Desktop' },
   { id: 'hidden', label: 'Ẩn' },
@@ -226,6 +228,8 @@ function ToggleSwitch({
   const onClass = accent === 'sky' ? 'bg-sky-500 justify-end' : 'bg-emerald-500 justify-end';
   return (
     <span
+      role="switch"
+      aria-checked={checked}
       className={`w-7 h-4 rounded-full p-0.5 transition-colors flex items-center flex-shrink-0 ${
         checked ? onClass : isLight ? 'bg-slate-900/20 justify-start' : 'bg-white/20 justify-start'
       }`}
@@ -461,6 +465,8 @@ export const ControlCenter = React.memo(function ControlCenter({
     <div className="w-full text-[11px] select-none flex flex-col gap-2" data-no-drag="true">
       {/* 4-Tab Liquid Glass Segmented Pill Bar */}
       <div
+        role="tablist"
+        aria-label="Danh mục cài đặt"
         className={`grid grid-cols-4 gap-1 p-0.5 rounded-full border ${
           isLight ? 'bg-white/45 border-white/80' : 'bg-white/[0.06] border-white/14'
         }`}
@@ -471,6 +477,8 @@ export const ControlCenter = React.memo(function ControlCenter({
             <button
               key={tab.id}
               type="button"
+              role="tab"
+              aria-selected={active}
               onPointerDown={(e) => e.stopPropagation()}
               onClick={() => setActiveTab(tab.id)}
               className={`px-1.5 py-1 rounded-full text-[10.5px] font-semibold flex items-center justify-center gap-1 cursor-pointer transition-colors ${
@@ -508,7 +516,7 @@ export const ControlCenter = React.memo(function ControlCenter({
                 <span className="font-semibold truncate text-[11px]">{resourceStatus.label}</span>
               </div>
               <span
-                className={`px-1.5 py-0.5 rounded-full border text-[9.5px] font-semibold tabular-nums flex-shrink-0 ${kbdBadge}`}
+                className={`px-1.5 py-0.5 rounded-full border text-[10px] font-semibold tabular-nums flex-shrink-0 ${kbdBadge}`}
               >
                 {resourceStatus.badge}
               </span>
@@ -530,7 +538,7 @@ export const ControlCenter = React.memo(function ControlCenter({
                 <span className="font-semibold truncate">Bật / Tắt toàn bộ Desktop Studio</span>
               </div>
               <div className="flex items-center gap-1.5 flex-shrink-0">
-                <span className={`px-1.5 py-0.5 rounded-md border text-[9.5px] font-mono ${kbdBadge}`}>
+                <span className={`px-1.5 py-0.5 rounded-md border text-[10px] font-mono ${kbdBadge}`}>
                   Ctrl+Alt+D
                 </span>
                 <ToggleSwitch checked={studioActive} isLight={isLight} />
@@ -594,7 +602,7 @@ export const ControlCenter = React.memo(function ControlCenter({
                           {preset.name}
                         </div>
                         <div
-                          className={`text-[9.5px] leading-tight truncate ${
+                          className={`text-[10px] leading-tight truncate ${
                             active ? 'opacity-75' : mutedText
                           }`}
                         >
@@ -629,7 +637,7 @@ export const ControlCenter = React.memo(function ControlCenter({
                           },
                         })
                   }
-                  className={`px-1.5 py-0.5 rounded-md border text-[9.5px] font-mono cursor-pointer transition-colors ${kbdBadge}`}
+                  className={`px-1.5 py-0.5 rounded-md border text-[10px] font-mono cursor-pointer transition-colors ${kbdBadge}`}
                   title="Chuyển nhanh chế độ Siêu nhẹ (Eco)"
                 >
                   Ctrl+Alt+E
@@ -657,7 +665,7 @@ export const ControlCenter = React.memo(function ControlCenter({
                         {isUltra && <Leaf className="w-2.5 h-2.5 flex-shrink-0" />}
                         <span className="truncate">{mode.label}</span>
                       </div>
-                      <div className={`text-[9px] mt-0.5 ${active ? 'opacity-85' : mutedText}`}>
+                      <div className={`text-[10px] mt-0.5 ${active ? 'opacity-85' : mutedText}`}>
                         {mode.sub}
                       </div>
                     </button>
@@ -705,6 +713,32 @@ export const ControlCenter = React.memo(function ControlCenter({
                   <ToggleSwitch checked={item.checked} isLight={isLight} />
                 </button>
               ))}
+
+              {eco.autoEcoOnBattery && (
+                <div className="pt-1 border-t border-white/10 space-y-1">
+                  <div className="flex items-center justify-between text-[10.5px]">
+                    <span className="font-medium">Ngưỡng pin chuyển Siêu nhẹ</span>
+                    <span className={`tabular-nums font-semibold ${mutedText}`}>
+                      {eco.batteryThresholdPct}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={15}
+                    max={50}
+                    step={5}
+                    aria-label="Ngưỡng pin chuyển Siêu nhẹ"
+                    value={Math.min(50, Math.max(15, eco.batteryThresholdPct))}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onChange={(e) =>
+                      onUpdateConfig({
+                        eco: { ...eco, batteryThresholdPct: Number(e.target.value) },
+                      })
+                    }
+                    className="w-full h-1.5 accent-emerald-500 cursor-pointer"
+                  />
+                </div>
+              )}
             </div>
           </>
         )}
@@ -795,6 +829,101 @@ export const ControlCenter = React.memo(function ControlCenter({
                   <span className="text-[10.5px] font-medium">Tiến độ ngày</span>
                   <ToggleSwitch checked={heroClock.showDayProgress} isLight={isLight} accent="sky" />
                 </button>
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={() =>
+                    onUpdateConfig({
+                      heroClock: { ...heroClock, showGreeting: !heroClock.showGreeting },
+                    })
+                  }
+                  className="col-span-2 flex items-center justify-between gap-1.5 cursor-pointer"
+                >
+                  <span className="text-[10.5px] font-medium">Lời chào theo buổi</span>
+                  <ToggleSwitch checked={heroClock.showGreeting} isLight={isLight} accent="sky" />
+                </button>
+              </div>
+            </div>
+
+            {/* Pomodoro Durations Quick Presets & Stepper */}
+            <div className={`rounded-2xl border ${pad} ${cardBg} space-y-1.5`}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold flex items-center gap-1.5">
+                  <Target className="w-3.5 h-3.5 text-sky-400" />
+                  Thời lượng Pomodoro
+                </span>
+                <span className={`text-[10px] font-semibold tabular-nums ${mutedText}`}>
+                  {config.pomodoroDurations.focusMin}/{config.pomodoroDurations.shortBreakMin}/
+                  {config.pomodoroDurations.longBreakMin} phút
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="grid grid-cols-2 gap-1 flex-1">
+                  {[
+                    { label: '25/5/15', focusMin: 25, shortBreakMin: 5, longBreakMin: 15 },
+                    { label: '50/10/20', focusMin: 50, shortBreakMin: 10, longBreakMin: 20 },
+                  ].map((preset) => {
+                    const active =
+                      config.pomodoroDurations.focusMin === preset.focusMin &&
+                      config.pomodoroDurations.shortBreakMin === preset.shortBreakMin &&
+                      config.pomodoroDurations.longBreakMin === preset.longBreakMin;
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={() =>
+                          onUpdateConfig({
+                            pomodoroDurations: {
+                              focusMin: preset.focusMin,
+                              shortBreakMin: preset.shortBreakMin,
+                              longBreakMin: preset.longBreakMin,
+                            },
+                          })
+                        }
+                        className={`px-2 py-1 rounded-xl border text-[10px] font-semibold cursor-pointer transition-colors ${
+                          active ? activeBtn : pillBtn
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="flex items-center gap-1 flex-shrink-0">
+                  <button
+                    type="button"
+                    aria-label="Giảm thời gian tập trung"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() =>
+                      onUpdateConfig({
+                        pomodoroDurations: {
+                          ...config.pomodoroDurations,
+                          focusMin: Math.max(5, config.pomodoroDurations.focusMin - 5),
+                        },
+                      })
+                    }
+                    className={`w-6 h-6 rounded-lg border flex items-center justify-center cursor-pointer ${pillBtn}`}
+                  >
+                    <Minus className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Tăng thời gian tập trung"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() =>
+                      onUpdateConfig({
+                        pomodoroDurations: {
+                          ...config.pomodoroDurations,
+                          focusMin: Math.min(90, config.pomodoroDurations.focusMin + 5),
+                        },
+                      })
+                    }
+                    className={`w-6 h-6 rounded-lg border flex items-center justify-center cursor-pointer ${pillBtn}`}
+                  >
+                    <Plus className="w-3 h-3" />
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -817,7 +946,10 @@ export const ControlCenter = React.memo(function ControlCenter({
                 <ToggleSwitch checked={atmosphere.enabled} isLight={isLight} />
               </button>
 
-              <div className={`space-y-1.5 ${atmosphere.enabled ? '' : 'opacity-50'}`}>
+              <div
+                inert={!atmosphere.enabled || undefined}
+                className={`space-y-1.5 ${atmosphere.enabled ? '' : 'opacity-50 pointer-events-none'}`}
+              >
                 <div className="grid grid-cols-3 gap-1">
                   {[
                     {
@@ -898,7 +1030,10 @@ export const ControlCenter = React.memo(function ControlCenter({
                 <ToggleSwitch checked={horizonAudio.enabled} isLight={isLight} />
               </button>
 
-              <div className={`space-y-1.5 ${horizonAudio.enabled ? '' : 'opacity-50'}`}>
+              <div
+                inert={!horizonAudio.enabled || undefined}
+                className={`space-y-1.5 ${horizonAudio.enabled ? '' : 'opacity-50 pointer-events-none'}`}
+              >
                 <div className="grid grid-cols-3 gap-1">
                   {HORIZON_STYLES.map((st) => (
                     <button
@@ -966,7 +1101,10 @@ export const ControlCenter = React.memo(function ControlCenter({
                 <ToggleSwitch checked={dock.enabled} isLight={isLight} />
               </button>
 
-              <div className={`space-y-2 ${dock.enabled ? '' : 'opacity-50'}`}>
+              <div
+                inert={!dock.enabled || undefined}
+                className={`space-y-2 ${dock.enabled ? '' : 'opacity-50 pointer-events-none'}`}
+              >
                 {/* Dock Mode Selector */}
                 <div className="grid grid-cols-2 gap-1">
                   {DOCK_MODES.map((m) => (
@@ -1080,7 +1218,7 @@ export const ControlCenter = React.memo(function ControlCenter({
                       <div className="text-[10.5px] font-medium truncate">
                         Gộp cửa sổ cùng ứng dụng
                       </div>
-                      <div className={`text-[9.5px] leading-tight truncate ${mutedText}`}>
+                      <div className={`text-[10px] leading-tight truncate ${mutedText}`}>
                         {dock.groupWindows !== false
                           ? 'Gộp icon kèm bộ chọn đa cửa sổ'
                           : 'Tách riêng từng cửa sổ trên Dock'}
@@ -1093,6 +1231,33 @@ export const ControlCenter = React.memo(function ControlCenter({
                     />
                   </button>
                 </div>
+
+                {typeof window !== 'undefined' && window.liquidAPI?.pickDockApp && (
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={async () => {
+                      const picked = await window.liquidAPI?.pickDockApp();
+                      if (!picked) return;
+                      const normPicked = picked.targetPath.trim().toLowerCase().replace(/\//g, '\\');
+                      const exists = dock.pinnedItems.some(
+                        (item) =>
+                          item.id === picked.id ||
+                          (normPicked &&
+                            item.targetPath.trim().toLowerCase().replace(/\//g, '\\') === normPicked),
+                      );
+                      if (!exists) {
+                        onUpdateConfig({
+                          dock: { ...dock, pinnedItems: [...dock.pinnedItems, picked] },
+                        });
+                      }
+                    }}
+                    className={`w-full px-2.5 py-1.5 rounded-xl border text-[10.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${pillBtn}`}
+                  >
+                    <Plus className="w-3.5 h-3.5 text-sky-500" />
+                    <span>Ghim thêm ứng dụng...</span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1224,7 +1389,7 @@ export const ControlCenter = React.memo(function ControlCenter({
                 Mở Cài đặt hệ thống Windows
               </span>
               <span className="inline-flex items-center gap-1">
-                <span className={`px-1.5 py-0.5 rounded-md border text-[9.5px] font-mono ${kbdBadge}`}>
+                <span className={`px-1.5 py-0.5 rounded-md border text-[10px] font-mono ${kbdBadge}`}>
                   Win+I
                 </span>
                 <ExternalLink className={`w-3 h-3 ${mutedText}`} />

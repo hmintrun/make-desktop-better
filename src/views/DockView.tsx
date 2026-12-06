@@ -19,14 +19,18 @@ import type {
   WallpaperInfo,
   WorkspaceRuntimeState,
 } from '../lib/types';
-import { resolveAutoTheme, sampleImageLuminance } from '../lib/contrast';
+import {
+  mapScreenRectToWallpaperImage,
+  resolveAutoTheme,
+  sampleImageLuminance,
+} from '../lib/contrast';
 import { resolveDockVisibilityState } from '../lib/eco';
 import { getDefaultLayout } from '../lib/layout-utils';
 import type { BuiltinSceneId } from '../lib/scenes';
 import { DEFAULT_COUNTDOWNS, SCENE_PRESETS } from '../lib/scenes';
-import { LiquidGlassFilters } from '../components/glass/LiquidGlassFilters';
+import { buildRustBlurredWallpaperUrl } from '../lib/wallpaper-cache';
 import { LiquidGlassDock } from '../components/dock/LiquidGlassDock';
-import { DEMO_WALLPAPER_URL } from './DesktopView';
+import { DEMO_WALLPAPER_URL } from '../lib/demo-data';
 
 export interface DockViewProps {
   previewMode?: boolean;
@@ -598,10 +602,21 @@ export function DockView({ previewMode = false }: DockViewProps) {
     };
   }, [isElectron, previewMode]);
 
-  // Sample bottom-center wallpaper luminance for adaptive Light / Dark glass contrast
+  // Sample bottom-center wallpaper luminance using downscaled thumbnail when available
   useEffect(() => {
     if (!wallpaper?.url) return;
     let cancelled = false;
+    const thumbUrl = wallpaper.blurredUrlBase
+      ? buildRustBlurredWallpaperUrl(
+          wallpaper.url,
+          2,
+          320,
+          180,
+          wallpaper.style,
+          wallpaper.blurredUrlBase,
+        )
+      : null;
+    const primarySrc = thumbUrl || wallpaper.url;
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
@@ -609,23 +624,43 @@ export function DockView({ previewMode = false }: DockViewProps) {
       const w = img.naturalWidth || img.width;
       const h = img.naturalHeight || img.height;
       if (w > 0 && h > 0) {
-        const lum = sampleImageLuminance(img, {
-          x: w * 0.25,
-          y: h * 0.86,
-          width: w * 0.5,
-          height: Math.max(28, h * 0.14),
-        });
+        const mw = activeDisplay.bounds.width || 1920;
+        const mh = activeDisplay.bounds.height || 1080;
+        const mapped = mapScreenRectToWallpaperImage(
+          {
+            x: mw * 0.25,
+            y: mh * 0.86,
+            width: mw * 0.5,
+            height: Math.max(28, mh * 0.14),
+          },
+          { width: mw, height: mh },
+          w,
+          h,
+          wallpaper.style,
+        );
+        const lum = sampleImageLuminance(img, mapped);
         setWallpaperLuminance(lum);
       }
     };
-    img.src = wallpaper.url;
+    img.onerror = () => {
+      if (!cancelled && img.src !== wallpaper.url) {
+        img.src = wallpaper.url;
+      }
+    };
+    img.src = primarySrc;
     return () => {
       cancelled = true;
     };
-  }, [wallpaper?.url]);
+  }, [
+    wallpaper?.url,
+    wallpaper?.blurredUrlBase,
+    wallpaper?.style,
+    activeDisplay.bounds.width,
+    activeDisplay.bounds.height,
+  ]);
 
   const resolvedTheme: ResolvedTheme = useMemo(
-    () => resolveAutoTheme(wallpaperLuminance, config.themeMode),
+    () => resolveAutoTheme(wallpaperLuminance, config.themeMode, 0.38),
     [wallpaperLuminance, config.themeMode],
   );
 
@@ -911,8 +946,13 @@ export function DockView({ previewMode = false }: DockViewProps) {
   }, [isElectron]);
 
   const [dockOverlayOpen, setDockOverlayOpen] = useState(false);
+  const [overlaySyncTick, setOverlaySyncTick] = useState(0);
   const dockRootRef = useRef<HTMLDivElement | null>(null);
   const lastReportedDockRectsRef = useRef<string>('');
+
+  const handleOverlayLayoutChange = useCallback(() => {
+    setOverlaySyncTick((n) => n + 1);
+  }, []);
 
   const handlePopoverOpenChange = useCallback(
     (open: boolean) => {
@@ -1055,20 +1095,8 @@ export function DockView({ previewMode = false }: DockViewProps) {
     refreshObservedElements();
     measureDock();
 
-    const mutationObs =
-      typeof MutationObserver !== 'undefined' && dockRootRef.current
-        ? new MutationObserver(() => {
-            refreshObservedElements();
-            measureDock();
-          })
-        : null;
-    if (mutationObs && dockRootRef.current) {
-      mutationObs.observe(dockRootRef.current, { childList: true, subtree: true });
-    }
-
     window.addEventListener('resize', measureDock);
     return () => {
-      mutationObs?.disconnect();
       resizeObs?.disconnect();
       window.removeEventListener('resize', measureDock);
     };
@@ -1077,6 +1105,7 @@ export function DockView({ previewMode = false }: DockViewProps) {
     isElectron,
     visibilityState,
     dockOverlayOpen,
+    overlaySyncTick,
     dockApps.pinned.length,
     dockApps.running.length,
     config.dock.pinnedItems.length,
@@ -1092,7 +1121,6 @@ export function DockView({ previewMode = false }: DockViewProps) {
       className="relative w-full h-full overflow-visible pointer-events-none"
       style={{ background: 'transparent' }}
     >
-      {!previewMode && <LiquidGlassFilters refractionScale={config.glassRefraction} />}
       {!previewMode && dockOverlayOpen && (
         <div
           aria-hidden="true"
@@ -1110,6 +1138,7 @@ export function DockView({ previewMode = false }: DockViewProps) {
           runtime={runtime}
           theme={resolvedTheme}
           wallpaperUrl={wallpaper?.url ?? null}
+          blurredUrlBase={wallpaper?.blurredUrlBase ?? null}
           wallpaperStyle={wallpaper?.style ?? 'fill'}
           dockPosition={dockPosition}
           monitorSize={monitorSize}
@@ -1126,6 +1155,7 @@ export function DockView({ previewMode = false }: DockViewProps) {
           onSetVolume={handleSetVolume}
           onSystemControl={handleSystemControl}
           onPopoverOpenChange={handlePopoverOpenChange}
+          onOverlayLayoutChange={handleOverlayLayoutChange}
           onHoverInteractive={handleHoverInteractive}
           onLocalPeekChange={handleLocalPeekChange}
         />
