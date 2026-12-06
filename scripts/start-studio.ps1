@@ -251,10 +251,25 @@ if ($Dev) {
 }
 
 $rustReleaseExe = Join-Path $rootDir 'target\release\liquid-desktop-studio.exe'
+$webviewLoaderDll = Join-Path $rootDir 'target\release\WebView2Loader.dll'
 $rendererHtml = Join-Path $rootDir 'dist\index.html'
+
+function Test-ExeImportsWebView2LoaderDll {
+    param([string]$ExePath)
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($ExePath)
+        $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+        return $ascii.IndexOf('WebView2Loader.dll', [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+    } catch {
+        return $true
+    }
+}
 
 function Test-StudioArtifactsUpToDate {
     if (-not (Test-Path -LiteralPath $rustReleaseExe) -or -not (Test-Path -LiteralPath $rendererHtml)) {
+        return $false
+    }
+    if ((-not (Test-Path -LiteralPath $webviewLoaderDll)) -and (Test-ExeImportsWebView2LoaderDll -ExePath $rustReleaseExe)) {
         return $false
     }
     $exeTime = (Get-Item -LiteralPath $rustReleaseExe).LastWriteTimeUtc
@@ -304,9 +319,26 @@ if ($ForceBuild -or -not (Test-StudioArtifactsUpToDate)) {
 if (-not (Test-Path -LiteralPath $rustReleaseExe)) {
     throw "Release executable not found after build: $rustReleaseExe"
 }
+if ((-not (Test-Path -LiteralPath $webviewLoaderDll)) -and (Test-ExeImportsWebView2LoaderDll -ExePath $rustReleaseExe)) {
+    throw "WebView2Loader.dll not found next to executable: $webviewLoaderDll"
+}
 
 if ($Background) {
-    Start-Process -FilePath $rustReleaseExe -WorkingDirectory $rootDir -WindowStyle Hidden | Out-Null
+    $spawned = $false
+    try {
+        $cim = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+            CommandLine      = "`"$rustReleaseExe`""
+            CurrentDirectory = $rootDir
+        } -ErrorAction Stop
+        if ($cim.ReturnValue -eq 0 -and $cim.ProcessId) {
+            $spawned = $true
+        }
+    } catch {
+        $spawned = $false
+    }
+    if (-not $spawned) {
+        Start-Process -FilePath $rustReleaseExe -WorkingDirectory $rootDir | Out-Null
+    }
     Write-Host "[Liquid Desktop Studio] Launched in background: $rustReleaseExe"
     exit 0
 }
