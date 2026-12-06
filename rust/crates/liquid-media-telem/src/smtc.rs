@@ -2,8 +2,9 @@ use crate::{now_unix_ms, safe_round};
 use base64::Engine;
 use liquid_core::{extract_dominant_color_hex, MediaAction, MediaState, MediaStatus};
 use std::collections::{HashMap, VecDeque};
-use std::sync::mpsc;
-use std::sync::Mutex;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -29,8 +30,7 @@ const THUMBNAIL_CACHE_CAPACITY: usize = 24;
 const MAX_THUMBNAIL_BYTES: u64 = 10 * 1024 * 1024;
 const WINRT_TIMEOUT: Duration = Duration::from_secs(10);
 const TIMELINE_DEBOUNCE: Duration = Duration::from_millis(450);
-const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(1000);
-const HEARTBEAT_MIN_ELAPSED: Duration = Duration::from_millis(850);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
 const UNIX_TO_WINDOWS_EPOCH_100NS: i64 = 116_444_736_000_000_000;
 
@@ -152,6 +152,10 @@ pub struct SmtcMonitor {
     cache: ThumbnailCache,
     last_status: MediaStatus,
     #[cfg(windows)]
+    metadata: MediaState,
+    #[cfg(windows)]
+    metadata_dirty: Arc<AtomicBool>,
+    #[cfg(windows)]
     manager: Option<GlobalSystemMediaTransportControlsSessionManager>,
     #[cfg(windows)]
     active_session: Option<GlobalSystemMediaTransportControlsSession>,
@@ -174,6 +178,10 @@ impl SmtcMonitor {
         Self {
             cache: ThumbnailCache::default(),
             last_status: MediaStatus::Closed,
+            #[cfg(windows)]
+            metadata: build_empty_media_state(),
+            #[cfg(windows)]
+            metadata_dirty: Arc::new(AtomicBool::new(true)),
             #[cfg(windows)]
             manager: None,
             #[cfg(windows)]
@@ -202,7 +210,7 @@ impl SmtcMonitor {
         {
             if self.manager.is_none() {
                 self.initialize_sync();
-            } else if self.active_session.is_none() {
+            } else if self.manager_token.is_none() {
                 self.attach_best_session(None);
             }
 
@@ -211,84 +219,17 @@ impl SmtcMonitor {
                 return build_empty_media_state();
             };
 
-            let source_app = session
-                .SourceAppUserModelId()
-                .map(|s| s.to_string_lossy())
-                .unwrap_or_default();
-            let is_spotify = source_app.to_ascii_lowercase().contains("spotify");
-
-            let status = session
-                .GetPlaybackInfo()
-                .and_then(|info| info.PlaybackStatus())
-                .map(map_playback_status)
-                .unwrap_or(MediaStatus::Closed);
-
-            let mut title = String::new();
-            let mut artist = String::new();
-            let mut album = String::new();
-            let mut thumbnail_base64: Option<String> = None;
-            let mut dominant_color_hex: Option<String> = None;
-
-            if let Ok(op) = session.TryGetMediaPropertiesAsync() {
-                if let Some(props) = await_winrt(op, WINRT_TIMEOUT) {
-                    title = props
-                        .Title()
-                        .map(|s| s.to_string_lossy())
-                        .unwrap_or_default();
-                    artist = props
-                        .Artist()
-                        .map(|s| s.to_string_lossy())
-                        .unwrap_or_default();
-                    album = props
-                        .AlbumTitle()
-                        .map(|s| s.to_string_lossy())
-                        .unwrap_or_default();
-                    let thumb_ref = props.Thumbnail().ok();
-                    if let Some(cached) = self.resolve_thumbnail(&title, &artist, &album, thumb_ref)
-                    {
-                        thumbnail_base64 = Some(cached.data_url);
-                        dominant_color_hex = Some(cached.dominant_color_hex);
-                    }
-                }
+            if self.metadata_dirty.swap(false, Ordering::AcqRel) {
+                self.refresh_metadata(&session);
             }
-
-            let mut position_sec = 0.0;
-            let mut duration_sec = 0.0;
-            if let Ok(timeline) = session.GetTimelineProperties() {
-                let start = timeline.StartTime().map(|t| t.Duration).unwrap_or(0);
-                let end = timeline.EndTime().map(|t| t.Duration).unwrap_or(0);
-                let pos = timeline.Position().map(|t| t.Duration).unwrap_or(0);
-                let last_updated = timeline
-                    .LastUpdatedTime()
-                    .map(|dt| dt.UniversalTime)
-                    .unwrap_or(0);
-
-                let (calc_pos, calc_dur) = interpolate_timeline_seconds(
-                    start,
-                    end,
-                    pos,
-                    last_updated,
-                    now_windows_universal_time_100ns(),
-                    status,
-                );
-                position_sec = calc_pos;
-                duration_sec = calc_dur;
-            }
-
+            let (status, position_sec, duration_sec) = Self::read_playback(&session);
             self.last_status = status;
-
             MediaState {
-                source_app,
-                is_spotify,
-                title,
-                artist,
-                album,
                 status,
-                position_sec: safe_round(position_sec, 2),
-                duration_sec: safe_round(duration_sec, 2),
-                thumbnail_base64,
-                dominant_color_hex,
+                position_sec,
+                duration_sec,
                 updated_at: now_unix_ms(),
+                ..self.metadata.clone()
             }
         }
         #[cfg(not(windows))]
@@ -296,6 +237,67 @@ impl SmtcMonitor {
             self.last_status = MediaStatus::Closed;
             build_empty_media_state()
         }
+    }
+
+    #[cfg(windows)]
+    fn refresh_metadata(&mut self, session: &GlobalSystemMediaTransportControlsSession) {
+        let Some(props) = session
+            .TryGetMediaPropertiesAsync()
+            .ok()
+            .and_then(|op| await_winrt(op, WINRT_TIMEOUT))
+        else {
+            return;
+        };
+        let title = props
+            .Title()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
+        let artist = props
+            .Artist()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
+        let album = props
+            .AlbumTitle()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
+        let thumbnail = self.resolve_thumbnail(&title, &artist, &album, props.Thumbnail().ok());
+        self.metadata.title = title;
+        self.metadata.artist = artist;
+        self.metadata.album = album;
+        (
+            self.metadata.thumbnail_base64,
+            self.metadata.dominant_color_hex,
+        ) = thumbnail
+            .map(|thumb| (Some(thumb.data_url), Some(thumb.dominant_color_hex)))
+            .unwrap_or_default();
+    }
+
+    #[cfg(windows)]
+    fn read_playback(
+        session: &GlobalSystemMediaTransportControlsSession,
+    ) -> (MediaStatus, f64, f64) {
+        let status = session
+            .GetPlaybackInfo()
+            .and_then(|info| info.PlaybackStatus())
+            .map(map_playback_status)
+            .unwrap_or(MediaStatus::Closed);
+        let (position, duration) = session
+            .GetTimelineProperties()
+            .map(|timeline| {
+                interpolate_timeline_seconds(
+                    timeline.StartTime().map(|t| t.Duration).unwrap_or(0),
+                    timeline.EndTime().map(|t| t.Duration).unwrap_or(0),
+                    timeline.Position().map(|t| t.Duration).unwrap_or(0),
+                    timeline
+                        .LastUpdatedTime()
+                        .map(|dt| dt.UniversalTime)
+                        .unwrap_or(0),
+                    now_windows_universal_time_100ns(),
+                    status,
+                )
+            })
+            .unwrap_or_default();
+        (status, safe_round(position, 2), safe_round(duration, 2))
     }
 
     pub fn execute_command(&mut self, action: MediaAction, position_sec: f64) -> bool {
@@ -363,19 +365,36 @@ impl SmtcMonitor {
 
         self.detach_session_handlers();
         self.active_session = chosen;
+        self.metadata = build_empty_media_state();
+        self.metadata_dirty = Arc::new(AtomicBool::new(true));
 
-        if let (Some(ref session), Some(tx)) = (&self.active_session, event_tx) {
-            let tx_props = tx.clone();
+        if let Some(ref session) = self.active_session {
+            self.metadata.source_app = session
+                .SourceAppUserModelId()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default();
+            self.metadata.is_spotify = self
+                .metadata
+                .source_app
+                .to_ascii_lowercase()
+                .contains("spotify");
+            let tx_props = event_tx.cloned();
+            let dirty = Arc::clone(&self.metadata_dirty);
             if let Ok(token) = session.MediaPropertiesChanged(&TypedEventHandler::<
                 GlobalSystemMediaTransportControlsSession,
                 MediaPropertiesChangedEventArgs,
             >::new(move |_, _| {
-                let _ = tx_props.send(SmtcWorkerMsg::MediaPropertiesChanged);
+                dirty.store(true, Ordering::Release);
+                if let Some(tx) = &tx_props {
+                    let _ = tx.send(SmtcWorkerMsg::MediaPropertiesChanged);
+                }
                 Ok(())
             })) {
                 self.session_tokens.media_props = Some(token);
             }
+        }
 
+        if let (Some(ref session), Some(tx)) = (&self.active_session, event_tx) {
             let tx_playback = tx.clone();
             if let Ok(token) = session.PlaybackInfoChanged(&TypedEventHandler::<
                 GlobalSystemMediaTransportControlsSession,
@@ -638,12 +657,13 @@ enum SmtcWorkerMsg {
         position_sec: f64,
     },
     GetSnapshot(mpsc::SyncSender<MediaState>),
+    SetPaused(bool),
     Shutdown,
 }
 
 pub struct SmtcService {
     tx: Mutex<Option<mpsc::Sender<SmtcWorkerMsg>>>,
-    worker: Option<JoinHandle<()>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl SmtcService {
@@ -683,36 +703,47 @@ impl SmtcService {
                 #[cfg(not(windows))]
                 let _ = &worker_tx;
 
-                let mut last_emit = Instant::now();
-                on_media(monitor.get_snapshot());
+                let mut paused = false;
+                let emit_snapshot = |monitor: &mut SmtcMonitor| {
+                    let snapshot = monitor.get_snapshot();
+                    let playback = (
+                        snapshot.status,
+                        snapshot.position_sec,
+                        snapshot.duration_sec,
+                    );
+                    on_media(snapshot);
+                    (Instant::now(), playback)
+                };
+                let (mut last_emit, mut last_playback) = emit_snapshot(&mut monitor);
 
                 loop {
-                    let wait_timeout = if monitor.last_status == MediaStatus::Playing {
+                    let wait_timeout = if !paused && monitor.last_status == MediaStatus::Playing {
                         HEARTBEAT_INTERVAL
                     } else {
                         Duration::from_secs(3600)
                     };
 
-                    match rx.recv_timeout(wait_timeout) {
-                        Ok(SmtcWorkerMsg::Shutdown) => break,
+                    let emit = match rx.recv_timeout(wait_timeout) {
+                        Ok(SmtcWorkerMsg::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            break
+                        }
+                        Ok(SmtcWorkerMsg::SetPaused(value)) => {
+                            let resumed = paused && !value;
+                            paused = value;
+                            resumed
+                        }
                         #[cfg(windows)]
                         Ok(SmtcWorkerMsg::SessionsChanged) => {
                             monitor.attach_best_session(Some(&worker_tx));
-                            last_emit = Instant::now();
-                            on_media(monitor.get_snapshot());
+                            monitor.metadata_dirty.store(true, Ordering::Release);
+                            true
                         }
                         #[cfg(windows)]
                         Ok(SmtcWorkerMsg::MediaPropertiesChanged)
-                        | Ok(SmtcWorkerMsg::PlaybackInfoChanged) => {
-                            last_emit = Instant::now();
-                            on_media(monitor.get_snapshot());
-                        }
+                        | Ok(SmtcWorkerMsg::PlaybackInfoChanged) => true,
                         #[cfg(windows)]
                         Ok(SmtcWorkerMsg::TimelinePropertiesChanged) => {
-                            if last_emit.elapsed() >= TIMELINE_DEBOUNCE {
-                                last_emit = Instant::now();
-                                on_media(monitor.get_snapshot());
-                            }
+                            last_emit.elapsed() >= TIMELINE_DEBOUNCE
                         }
                         Ok(SmtcWorkerMsg::ExecuteCommand {
                             action,
@@ -720,22 +751,38 @@ impl SmtcService {
                         }) => {
                             let _ = monitor.execute_command(action, position_sec);
                             thread::sleep(Duration::from_millis(80));
-                            last_emit = Instant::now();
-                            on_media(monitor.get_snapshot());
+                            true
                         }
                         Ok(SmtcWorkerMsg::GetSnapshot(reply)) => {
-                            let snap = monitor.get_snapshot();
-                            let _ = reply.send(snap);
+                            let _ = reply.send(monitor.get_snapshot());
+                            false
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if monitor.last_status == MediaStatus::Playing
-                                && last_emit.elapsed() >= HEARTBEAT_MIN_ELAPSED
-                            {
-                                last_emit = Instant::now();
-                                on_media(monitor.get_snapshot());
+                            #[cfg(windows)]
+                            if !paused && monitor.last_status == MediaStatus::Playing {
+                                if let Some(session) = &monitor.active_session {
+                                    let (status, position, duration) =
+                                        SmtcMonitor::read_playback(session);
+                                    let (old_status, old_pos, old_duration) = last_playback;
+                                    let expected = if old_duration > 0.0 {
+                                        (old_pos + last_emit.elapsed().as_secs_f64())
+                                            .min(old_duration)
+                                    } else {
+                                        old_pos
+                                    };
+                                    if status != old_status
+                                        || duration != old_duration
+                                        || (position - expected).abs() > 1.0
+                                    {
+                                        (last_emit, last_playback) = emit_snapshot(&mut monitor);
+                                    }
+                                }
                             }
+                            false
                         }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    if emit && !paused {
+                        (last_emit, last_playback) = emit_snapshot(&mut monitor);
                     }
                 }
             })
@@ -743,7 +790,7 @@ impl SmtcService {
 
         Self {
             tx: Mutex::new(Some(tx)),
-            worker,
+            worker: Mutex::new(worker),
         }
     }
 
@@ -770,10 +817,28 @@ impl SmtcService {
             .unwrap_or_else(|_| build_empty_media_state())
     }
 
+    pub fn set_paused(&self, paused: bool) {
+        if let Ok(guard) = self.tx.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(SmtcWorkerMsg::SetPaused(paused));
+            }
+        }
+    }
+
     pub fn shutdown(&self) {
         if let Ok(mut guard) = self.tx.lock() {
             if let Some(tx) = guard.take() {
                 let _ = tx.send(SmtcWorkerMsg::Shutdown);
+            }
+        }
+        let worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(worker) = worker {
+            if worker.thread().id() != thread::current().id() {
+                let _ = worker.join();
             }
         }
     }
@@ -782,9 +847,6 @@ impl SmtcService {
 impl Drop for SmtcService {
     fn drop(&mut self) {
         self.shutdown();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
     }
 }
 

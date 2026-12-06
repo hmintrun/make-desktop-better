@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
@@ -23,16 +23,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetLayeredWindowAttributes, GetMessageW, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
     KillTimer, PeekMessageW, PostThreadMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindowAsync, TranslateMessage, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
-    GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM, HWND_TOPMOST,
-    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MSG, PM_NOREMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WM_QUIT,
-    WM_TIMER, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_THICKFRAME,
+    SetWindowPos, ShowWindowAsync, TranslateMessage, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE,
+    EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM, HWND_TOPMOST,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MSG, OBJID_WINDOW, PM_NOREMOVE, SWP_ASYNCWINDOWPOS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT, WM_TIMER, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
-const FALLBACK_TIMER_MS: u32 = 350;
+const FALLBACK_TIMER_MS: u32 = 5_000;
+const LOCATION_DEBOUNCE_MS: u32 = 40;
 
 /// Exact set of system/shell window classes ignored during workspace visibility
 /// and dock window scans (ported 1:1 from `native/WindowPinner.cs`).
@@ -272,6 +274,7 @@ pub type WorkspaceVisibilityCallback = Arc<dyn Fn(WorkspaceVisibilityEvent) + Se
 #[derive(Default)]
 struct PinnerInner {
     pinned_hwnd: isize,
+    disabled: bool,
     island_hwnd: isize,
     dock_hwnd: isize,
     own_pid: u32,
@@ -290,6 +293,7 @@ struct PinnerShared {
 }
 
 thread_local! {
+    static DEBOUNCE_TIMER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ACTIVE_PINNER: RefCell<Option<Arc<PinnerShared>>> = const { RefCell::new(None) };
 }
 
@@ -426,8 +430,7 @@ impl WindowPinner {
             return;
         };
 
-        // SAFETY: `hwnd` is validated with `IsWindow`; querying/updating GWL_EXSTYLE and calling
-        // SetWindowPos with SWP_FRAMECHANGED is safe on a live window.
+        // Updating the extended style is sufficient for layered-window hit testing.
         unsafe {
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let mut desired = ex_style | (WS_EX_TOOLWINDOW.0 as isize);
@@ -442,15 +445,6 @@ impl WindowPinner {
             }
 
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
-            let _ = SetWindowPos(
-                hwnd,
-                HWND::default(),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
         }
     }
 
@@ -536,21 +530,20 @@ impl WindowPinner {
 
     /// Keeps the desktop canvas visible (un-minimized) and parked at `HWND_BOTTOM`.
     pub fn keep_bottom(&self, hwnd_raw: isize) {
-        let target_raw = if hwnd_raw != 0 {
-            hwnd_raw
-        } else {
-            let guard = match self.shared.inner.lock() {
-                Ok(g) => g,
-                Err(e) => e.into_inner(),
+        let guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.disabled && guard.pinned_hwnd != 0 {
+            let raw = if hwnd_raw == 0 {
+                guard.pinned_hwnd
+            } else {
+                hwnd_raw
             };
-            guard.pinned_hwnd
-        };
+            keep_hwnd_at_bottom(raw);
+        }
+    }
 
-        let Some(target) = valid_hwnd(target_raw) else {
-            return;
-        };
-
-        keep_hwnd_at_bottom(target);
+    pub fn set_enabled(&self, enabled: bool) {
+        let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.disabled = !enabled;
     }
 
     /// Updates just the island zone rectangle and triggers an immediate evaluation.
@@ -587,6 +580,8 @@ impl WindowPinner {
             if let Some(h) = valid_hwnd(config.desktop_hwnd) {
                 guard.pinned_hwnd = config.desktop_hwnd;
                 capture_pid_into(&mut guard, h);
+            } else {
+                guard.pinned_hwnd = 0;
             }
             if let Some(h) = valid_hwnd(config.island_hwnd) {
                 guard.island_hwnd = config.island_hwnd;
@@ -720,12 +715,10 @@ fn capture_pid_into(inner: &mut PinnerInner, hwnd: HWND) {
 }
 
 fn find_desktop_owner_hwnd() -> HWND {
-    let progman_wide: Vec<u16> = "Progman\0".encode_utf16().collect();
-    // SAFETY: `progman_wide` is NUL-terminated UTF-16; `FindWindowW` and `GetShellWindow`
-    // are read-only queries.
+    // SAFETY: These are read-only Win32 queries using a static UTF-16 string.
     unsafe {
-        let progman = FindWindowW(PCWSTR(progman_wide.as_ptr()), PCWSTR::null())
-            .unwrap_or_else(|_| HWND::default());
+        let progman =
+            FindWindowW(w!("Progman"), PCWSTR::null()).unwrap_or_else(|_| HWND::default());
         if !progman.0.is_null() {
             progman
         } else {
@@ -734,8 +727,11 @@ fn find_desktop_owner_hwnd() -> HWND {
     }
 }
 
-fn keep_hwnd_at_bottom(target: HWND) {
-    // SAFETY: `target` is validated with `IsWindow` by callers.
+fn keep_hwnd_at_bottom(pinned_hwnd: isize) {
+    let Some(target) = valid_hwnd(pinned_hwnd) else {
+        return;
+    };
+    // SAFETY: The validated target is repositioned without blocking its owner thread.
     unsafe {
         if IsIconic(target).as_bool() || !IsWindowVisible(target).as_bool() {
             let _ = ShowWindowAsync(target, SW_SHOWNOACTIVATE);
@@ -747,7 +743,7 @@ fn keep_hwnd_at_bottom(target: HWND) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         );
     }
 }
@@ -808,13 +804,20 @@ fn evaluate_shared(shared: &Arc<PinnerShared>, force_emit: bool) -> WorkspaceVis
     snap
 }
 
+fn wide_class_eq(wide: &[u16], ascii: &str) -> bool {
+    wide.len() == ascii.len()
+        && wide
+            .iter()
+            .zip(ascii.bytes())
+            .all(|(&ch, byte)| u8::try_from(ch).is_ok_and(|ch| ch.eq_ignore_ascii_case(&byte)))
+}
+
 struct EnumScanState {
     pinned_hwnd: isize,
     island_hwnd: isize,
     dock_hwnd: isize,
     own_pid: u32,
     fg_hwnd: HWND,
-    shelldll_defview_wide: Vec<u16>,
     candidates: Vec<WindowCandidate>,
 }
 
@@ -832,7 +835,6 @@ fn collect_z_order_candidates(
         dock_hwnd,
         own_pid,
         fg_hwnd,
-        shelldll_defview_wide: "SHELLDLL_DefView\0".encode_utf16().collect(),
         candidates: Vec::with_capacity(32),
     };
 
@@ -869,19 +871,14 @@ unsafe extern "system" fn enum_visibility_proc(hwnd: HWND, lparam: LPARAM) -> BO
 
         let mut class_buf = [0u16; 128];
         let class_len = GetClassNameW(hwnd, &mut class_buf);
-        let class_name = if class_len > 0 {
-            String::from_utf16_lossy(&class_buf[..(class_len as usize).min(class_buf.len())])
-        } else {
-            String::new()
-        };
+        let class_name = &class_buf[..(class_len.max(0) as usize).min(class_buf.len())];
 
         // Stop Z-order walk when reaching the Desktop host (preserves Win+D Show Desktop cleanly)
-        if class_name.eq_ignore_ascii_case("WorkerW") || class_name.eq_ignore_ascii_case("Progman")
-        {
+        if wide_class_eq(class_name, "WorkerW") || wide_class_eq(class_name, "Progman") {
             let def_view = FindWindowExW(
                 hwnd,
                 HWND::default(),
-                PCWSTR(state.shelldll_defview_wide.as_ptr()),
+                w!("SHELLDLL_DefView"),
                 PCWSTR::null(),
             )
             .unwrap_or_else(|_| HWND::default());
@@ -891,7 +888,10 @@ unsafe extern "system" fn enum_visibility_proc(hwnd: HWND, lparam: LPARAM) -> BO
             return TRUE;
         }
 
-        if is_ignored_window_class(&class_name) {
+        if IGNORED_WINDOW_CLASSES
+            .iter()
+            .any(|ignored| wide_class_eq(class_name, ignored))
+        {
             return TRUE;
         }
 
@@ -997,36 +997,24 @@ fn hook_message_loop(shared: Arc<PinnerShared>, ready_tx: mpsc::SyncSender<u32>)
 
     // SAFETY: Installing out-of-context WinEvent hooks on this message-pump thread and
     // unhooking them before thread exit is standard Win32 practice.
-    let (hook_fg, hook_min, hook_move, timer_id) = unsafe {
-        let fg = SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
-            None,
-            Some(win_event_callback),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT,
-        );
-        let min = SetWinEventHook(
-            EVENT_SYSTEM_MINIMIZESTART,
-            EVENT_SYSTEM_MINIMIZEEND,
-            None,
-            Some(win_event_callback),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT,
-        );
-        let mv = SetWinEventHook(
-            EVENT_SYSTEM_MOVESIZEEND,
-            EVENT_SYSTEM_MOVESIZEEND,
-            None,
-            Some(win_event_callback),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT,
-        );
-        let timer = SetTimer(HWND::default(), 0, FALLBACK_TIMER_MS, None);
-        (fg, min, mv, timer)
+    let (hooks, timer_id) = unsafe {
+        let hooks = [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+        ]
+        .map(|(first, last)| {
+            let flags = if first >= EVENT_OBJECT_CREATE {
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+            } else {
+                WINEVENT_OUTOFCONTEXT
+            };
+            SetWinEventHook(first, last, None, Some(win_event_callback), 0, 0, flags)
+        });
+        (hooks, SetTimer(HWND::default(), 0, FALLBACK_TIMER_MS, None))
     };
 
     let _ = ready_tx.send(tid);
@@ -1038,7 +1026,18 @@ fn hook_message_loop(shared: Arc<PinnerShared>, ready_tx: mpsc::SyncSender<u32>)
             && GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0
         {
             if msg.message == WM_TIMER {
-                let _ = evaluate_shared(&shared, false);
+                let debounce = DEBOUNCE_TIMER.with(|timer| {
+                    if timer.get() == msg.wParam.0 {
+                        timer.set(0);
+                        let _ = KillTimer(HWND::default(), msg.wParam.0);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if debounce || msg.wParam.0 == timer_id {
+                    let _ = evaluate_shared(&shared, false);
+                }
             }
             let _ = TranslateMessage(&msg);
             let _ = DispatchMessageW(&msg);
@@ -1047,14 +1046,14 @@ fn hook_message_loop(shared: Arc<PinnerShared>, ready_tx: mpsc::SyncSender<u32>)
         if timer_id != 0 {
             let _ = KillTimer(HWND::default(), timer_id);
         }
-        if !hook_fg.is_invalid() {
-            let _ = UnhookWinEvent(hook_fg);
+        let debounce = DEBOUNCE_TIMER.with(|timer| timer.replace(0));
+        if debounce != 0 {
+            let _ = KillTimer(HWND::default(), debounce);
         }
-        if !hook_min.is_invalid() {
-            let _ = UnhookWinEvent(hook_min);
-        }
-        if !hook_move.is_invalid() {
-            let _ = UnhookWinEvent(hook_move);
+        for hook in hooks {
+            if !hook.is_invalid() {
+                let _ = UnhookWinEvent(hook);
+            }
         }
     }
 
@@ -1066,9 +1065,9 @@ fn hook_message_loop(shared: Arc<PinnerShared>, ready_tx: mpsc::SyncSender<u32>)
 unsafe extern "system" fn win_event_callback(
     _hook: HWINEVENTHOOK,
     event_type: u32,
-    _hwnd: HWND,
-    _id_object: i32,
-    _id_child: i32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
     _event_thread: u32,
     _event_time: u32,
 ) {
@@ -1081,20 +1080,28 @@ unsafe extern "system" fn win_event_callback(
         return;
     }
 
-    let pinned_hwnd = {
-        let guard = match shared.inner.lock() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
-        };
-        guard.pinned_hwnd
-    };
+    if event_type >= EVENT_OBJECT_CREATE {
+        if hwnd.0.is_null() || id_object != OBJID_WINDOW.0 || id_child != 0 {
+            return;
+        }
+        // Keep one timer pending per burst, even during a continuous window drag.
+        if DEBOUNCE_TIMER.with(|timer| {
+            if timer.get() == 0 {
+                timer.set(unsafe { SetTimer(HWND::default(), 0, LOCATION_DEBOUNCE_MS, None) });
+            }
+            timer.get() != 0
+        }) {
+            return;
+        }
+    }
 
-    if let Some(target) = valid_hwnd(pinned_hwnd) {
-        if event_type == EVENT_SYSTEM_MINIMIZESTART
-            || event_type == EVENT_SYSTEM_MINIMIZEEND
-            || event_type == EVENT_SYSTEM_FOREGROUND
-        {
-            keep_hwnd_at_bottom(target);
+    if matches!(
+        event_type,
+        EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND | EVENT_SYSTEM_FOREGROUND
+    ) {
+        let guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.disabled {
+            keep_hwnd_at_bottom(guard.pinned_hwnd);
         }
     }
 

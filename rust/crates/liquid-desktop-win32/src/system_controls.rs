@@ -18,8 +18,7 @@ use windows::core::{PCWSTR, VARIANT};
 use windows::Win32::Devices::Bluetooth::{
     BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindFirstRadio,
     BluetoothFindNextDevice, BluetoothFindNextRadio, BluetoothFindRadioClose,
-    BluetoothIsConnectable, BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS,
-    BLUETOOTH_FIND_RADIO_PARAMS,
+    BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BLUETOOTH_FIND_RADIO_PARAMS,
 };
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, BOOL, ERROR_BUFFER_OVERFLOW, HANDLE, HWND, TRUE};
@@ -238,7 +237,8 @@ impl SystemControls {
 
     /// Synchronously collects the full [`SystemStatusState`] snapshot.
     pub fn get_snapshot(&self) -> SystemStatusState {
-        collect_system_status(&self.shared)
+        initialize_brightness(&self.shared);
+        collect_system_status(&self.shared, &mut NetworkQueries::default())
     }
 
     /// Executes a shell control action and returns whether it was handled.
@@ -363,6 +363,8 @@ fn ensure_poll_thread_locked(shared: &Arc<SystemControlsShared>, state: &mut Pol
 
 fn poll_worker_loop(shared: Arc<SystemControlsShared>) {
     let _com = ComMtaGuard::enter();
+    let mut network = NetworkQueries::default();
+    initialize_brightness(&shared);
 
     loop {
         if shared.disposed.load(Ordering::Acquire) {
@@ -386,7 +388,7 @@ fn poll_worker_loop(shared: Arc<SystemControlsShared>) {
         }
 
         if polling_enabled || force_emit {
-            let snap = collect_system_status(&shared);
+            let snap = collect_system_status(&shared, &mut network);
             let should_emit = {
                 let mut guard = match shared.poller.lock() {
                     Ok(g) => g,
@@ -432,9 +434,19 @@ fn poll_worker_loop(shared: Arc<SystemControlsShared>) {
     }
 }
 
-fn collect_system_status(shared: &Arc<SystemControlsShared>) -> SystemStatusState {
-    let (wifi_enabled, wifi_connected, wifi_ssid, wifi_signal) = query_wifi_status();
-    let ethernet_connected = query_ethernet_connected();
+#[derive(Default)]
+struct NetworkQueries {
+    wlan: Option<WlanClientHandle>,
+    adapters: Vec<u64>,
+}
+
+fn collect_system_status(
+    shared: &Arc<SystemControlsShared>,
+    network: &mut NetworkQueries,
+) -> SystemStatusState {
+    let (wifi_enabled, wifi_connected, wifi_ssid, wifi_signal) =
+        query_wifi_status(&mut network.wlan);
+    let ethernet_connected = query_ethernet_connected(&mut network.adapters);
     let (bluetooth_supported, bluetooth_enabled, bluetooth_connected_count, bluetooth_device_name) =
         query_bluetooth_status(shared);
     let audio_device_name = query_audio_device_name();
@@ -486,27 +498,34 @@ impl Drop for WlanMemoryGuard {
     }
 }
 
-fn query_wifi_status() -> (bool, bool, Option<String>, i32) {
-    let mut negotiated_version: u32 = 0;
-    let mut client_handle = HANDLE::default();
-    // SAFETY: Opening a native Wi-Fi client handle with standard out-pointers.
-    let open_res = unsafe {
+fn open_wlan_client() -> Option<WlanClientHandle> {
+    let mut negotiated_version = 0;
+    let mut handle = HANDLE::default();
+    // SAFETY: Both out-pointers are valid for the WLAN API.
+    let status = unsafe {
         WlanOpenHandle(
             WLAN_API_VERSION_2,
             None,
             &mut negotiated_version,
-            &mut client_handle,
+            &mut handle,
         )
     };
-    if open_res != 0 || client_handle.0.is_null() {
-        return (false, false, None, 0);
+    (status == 0 && !handle.0.is_null()).then_some(WlanClientHandle(handle))
+}
+
+fn query_wifi_status(cached: &mut Option<WlanClientHandle>) -> (bool, bool, Option<String>, i32) {
+    if cached.is_none() {
+        *cached = open_wlan_client();
     }
-    let client = WlanClientHandle(client_handle);
+    let Some(client) = cached.as_ref() else {
+        return (false, false, None, 0);
+    };
 
     let mut iface_list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
     // SAFETY: `client.0` is a live WLAN handle; `iface_list_ptr` is freed via `WlanMemoryGuard`.
     let enum_res = unsafe { WlanEnumInterfaces(client.0, None, &mut iface_list_ptr) };
     if enum_res != 0 || iface_list_ptr.is_null() {
+        *cached = None;
         return (false, false, None, 0);
     }
     let _list_guard = WlanMemoryGuard(iface_list_ptr.cast::<c_void>());
@@ -636,12 +655,14 @@ fn is_wlan_interface_radio_on(
 // Ethernet (`GetAdaptersAddresses`)
 // =============================================================================
 
-fn query_ethernet_connected() -> bool {
-    let mut buf_len: u32 = 16 * 1024;
-    let mut buf = vec![0u8; buf_len as usize];
-
+fn query_ethernet_connected(buf: &mut Vec<u64>) -> bool {
+    if buf.is_empty() {
+        buf.resize(16 * 1024 / size_of::<u64>(), 0);
+    }
+    let mut queried = false;
     for _ in 0..3 {
-        // SAFETY: `buf` is aligned/sized to `buf_len` bytes for `GetAdaptersAddresses`.
+        let mut buf_len = (buf.len() * size_of::<u64>()) as u32;
+        // SAFETY: The reused allocation has room for buf_len bytes and aligns adapter entries.
         let status = unsafe {
             GetAdaptersAddresses(
                 AF_UNSPEC.0 as u32,
@@ -652,16 +673,15 @@ fn query_ethernet_connected() -> bool {
             )
         };
         if status == 0 {
+            queried = true;
             break;
         }
-        if status == ERROR_BUFFER_OVERFLOW.0 && buf_len > 0 {
-            buf.resize(buf_len as usize, 0);
-            continue;
+        if status != ERROR_BUFFER_OVERFLOW.0 || buf_len == 0 {
+            return false;
         }
-        return false;
+        buf.resize((buf_len as usize).div_ceil(size_of::<u64>()), 0);
     }
-
-    if buf.is_empty() {
+    if !queried {
         return false;
     }
 
@@ -772,9 +792,8 @@ fn query_bluetooth_status(shared: &Arc<SystemControlsShared>) -> (bool, bool, u3
         loop {
             if !current.0.is_null() && !current.is_invalid() {
                 // SAFETY: `current` is a live Bluetooth radio handle.
-                let connectable = unsafe { BluetoothIsConnectable(current).as_bool() };
                 // An enumerated Windows radio handle indicates the Bluetooth radio is powered on.
-                bluetooth_enabled = connectable || true;
+                bluetooth_enabled = true;
                 radio_handles.push(OwnedKernelHandle(current));
             }
 
@@ -1148,52 +1167,34 @@ fn set_brightness_wmi_fallback(level: i32) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn query_brightness(shared: &Arc<SystemControlsShared>) -> (bool, i32) {
-    let mut state = match shared.brightness.lock() {
-        Ok(g) => g,
-        Err(e) => e.into_inner(),
-    };
+fn initialize_brightness(shared: &SystemControlsShared) {
+    let mut state = shared.brightness.lock().unwrap_or_else(|e| e.into_inner());
+    if state.backend != BrightnessBackend::Unknown {
+        return;
+    }
+    if let Some(level) = query_brightness_lcd() {
+        state.backend = BrightnessBackend::Lcd;
+        state.cached_level = level;
+    } else if let Some(level) = query_brightness_wmi_fallback() {
+        state.backend = BrightnessBackend::Wmi;
+        state.cached_level = level;
+    } else {
+        state.backend = BrightnessBackend::Unsupported;
+    }
+}
 
-    match state.backend {
-        BrightnessBackend::Unsupported => (false, state.cached_level),
-        BrightnessBackend::Lcd => {
-            if let Some(level) = query_brightness_lcd() {
-                state.cached_level = level;
-                (true, level)
-            } else if let Some(level) = query_brightness_wmi_fallback() {
-                state.backend = BrightnessBackend::Wmi;
-                state.cached_level = level;
-                (true, level)
-            } else {
-                (false, state.cached_level)
-            }
-        }
-        BrightnessBackend::Wmi => {
-            if let Some(level) = query_brightness_wmi_fallback() {
-                state.cached_level = level;
-                (true, level)
-            } else {
-                state.backend = BrightnessBackend::Unsupported;
-                (false, state.cached_level)
-            }
-        }
-        BrightnessBackend::Unknown => {
-            // Fast path first: `< 0.5ms` kernel `\\.\LCD` IOCTL
-            if let Some(level) = query_brightness_lcd() {
-                state.backend = BrightnessBackend::Lcd;
-                state.cached_level = level;
-                return (true, level);
-            }
-            // Fallback only if `\\.\LCD` is unavailable on this OEM driver
-            if let Some(level) = query_brightness_wmi_fallback() {
-                state.backend = BrightnessBackend::Wmi;
-                state.cached_level = level;
-                return (true, level);
-            }
-            state.backend = BrightnessBackend::Unsupported;
-            (false, state.cached_level)
+fn query_brightness(shared: &SystemControlsShared) -> (bool, i32) {
+    let mut state = shared.brightness.lock().unwrap_or_else(|e| e.into_inner());
+    if state.backend == BrightnessBackend::Lcd {
+        if let Some(level) = query_brightness_lcd() {
+            state.cached_level = level;
         }
     }
+    let supported = matches!(
+        state.backend,
+        BrightnessBackend::Lcd | BrightnessBackend::Wmi
+    );
+    (supported, state.cached_level)
 }
 
 fn apply_brightness(shared: &Arc<SystemControlsShared>, level: i32) {

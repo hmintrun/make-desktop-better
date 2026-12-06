@@ -2,28 +2,25 @@
 
 use crate::encode_bgra_to_png_data_url;
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 use std::{ffi::c_void, mem::size_of, ptr, slice};
-use windows::Win32::Foundation::{HANDLE, HWND, RECT};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
-use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowDisplayAffinity, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    PW_RENDERFULLCONTENT,
+    GetWindowDisplayAffinity, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+    IsWindowVisible, SendMessageTimeoutW, PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    WM_NULL,
 };
 
 struct CaptureDpiContext(DPI_AWARENESS_CONTEXT);
@@ -121,6 +118,23 @@ fn capture_window_preview(hwnd: &str, expected_pid: u32) -> Option<String> {
         if pixels.is_null() || dib.previous.0.is_null() || dib.previous.0 as isize == -1 {
             return None;
         }
+        let mut result = 0;
+        if IsHungAppWindow(hwnd).as_bool()
+            || SendMessageTimeoutW(
+                hwnd,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_BLOCK | SMTO_ABORTIFHUNG,
+                45,
+                Some(&mut result),
+            )
+            .0 == 0
+        {
+            return None;
+        }
+        // PrintWindow is synchronous. Recheck responsiveness on this capture worker
+        // immediately before asking the target to render.
         if !PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() {
             return None;
         }
@@ -136,16 +150,14 @@ fn capture_window_preview(hwnd: &str, expected_pid: u32) -> Option<String> {
     let out_width = ((width as f64 * scale).round() as usize).max(1);
     let out_height = ((height as f64 * scale).round() as usize).max(1);
     let pixels = unsafe { slice::from_raw_parts(pixels.cast::<u8>(), width * height * 4) };
-    let mut thumbnail = Vec::with_capacity(out_width * out_height * 4);
+    let mut thumbnail = vec![255u8; out_width * out_height * 4];
     for y in 0..out_height {
+        let src_row = y * height / out_height * width;
+        let dst_row = y * out_width;
         for x in 0..out_width {
-            let offset = (y * height / out_height * width + x * width / out_width) * 4;
-            thumbnail.extend_from_slice(&[
-                pixels[offset],
-                pixels[offset + 1],
-                pixels[offset + 2],
-                255,
-            ]);
+            let src = (src_row + x * width / out_width) * 4;
+            let dst = (dst_row + x) * 4;
+            thumbnail[dst..dst + 3].copy_from_slice(&pixels[src..src + 3]);
         }
     }
     drop(dib);
@@ -163,66 +175,11 @@ pub type PreviewWindow = (String, u32);
 
 const MAX_CACHED_PREVIEWS: usize = 48;
 const PREVIEW_BATCH_BUDGET: Duration = Duration::from_millis(450);
-const PREVIEW_WINDOW_BUDGET: Duration = Duration::from_millis(230);
-const MAX_PREVIEW_BYTES: u64 = 400 * 1024;
-const PREVIEW_HELPER_ARG: &str = "--dock-preview-once";
+const MAX_PREVIEW_BYTES: usize = 400 * 1024;
 
-/// The child owns the synchronous Win32 call and exits before starting the application runtime.
+/// Retained for compatibility with the application entry point.
 pub fn maybe_run_preview_cli() -> Option<i32> {
-    let mut args = std::env::args().skip(1);
-    if args.next().as_deref() != Some(PREVIEW_HELPER_ARG) {
-        return None;
-    }
-    let (Some(hwnd), Some(pid)) = (args.next(), args.next().and_then(|pid| pid.parse().ok()))
-    else {
-        return Some(2);
-    };
-    // Bound the helper's lifetime even if its parent has exited.
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(1));
-        std::process::exit(1);
-    });
-    if let Some(image) = capture_window_preview(&hwnd, pid) {
-        let mut stdout = std::io::stdout().lock();
-        let result = stdout
-            .write_all(image.as_bytes())
-            .and_then(|()| stdout.flush());
-        return Some(i32::from(result.is_err()));
-    }
-    Some(0)
-}
-
-fn capture_with_deadline(key: &PreviewWindow, batch_deadline: Instant) -> Option<String> {
-    let deadline = batch_deadline.min(Instant::now() + PREVIEW_WINDOW_BUDGET);
-    let mut output = tempfile::tempfile().ok()?;
-    let mut child = Command::new(std::env::current_exe().ok()?)
-        .args([PREVIEW_HELPER_ARG, &key.0, &key.1.to_string()])
-        .stdin(Stdio::null())
-        .stdout(output.try_clone().ok()?)
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .spawn()
-        .ok()?;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            _ => {
-                let _ = child.kill();
-                return None;
-            }
-        }
-    }
-    output.seek(SeekFrom::Start(0)).ok()?;
-    let mut image = String::new();
-    output
-        .take(MAX_PREVIEW_BYTES + 1)
-        .read_to_string(&mut image)
-        .ok()?;
-    (image.starts_with("data:image/png;base64,") && image.len() as u64 <= MAX_PREVIEW_BYTES)
-        .then_some(image)
+    None
 }
 
 struct CachedImage {
@@ -359,7 +316,9 @@ impl PreviewCapture {
                 };
                 window.last_attempt = Some(Instant::now());
             }
-            let Some(image) = capture_with_deadline(&key, deadline) else {
+            let Some(image) = capture_window_preview(&key.0, key.1)
+                .filter(|image| image.len() <= MAX_PREVIEW_BYTES)
+            else {
                 continue;
             };
             let mut state = self

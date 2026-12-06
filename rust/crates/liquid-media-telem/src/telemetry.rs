@@ -98,9 +98,9 @@ extern "system" {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct RawProcessSample {
+struct RawProcessSample<Name> {
     pub pid: u32,
-    pub name: String,
+    pub name: Name,
     pub cpu_time_100ns: u64,
     pub working_set_bytes: u64,
 }
@@ -141,7 +141,7 @@ struct GpuPdhQuery {
     engine_util: Option<PdhCounterHandle>,
     mem_dedicated: Option<PdhCounterHandle>,
     mem_shared: Option<PdhCounterHandle>,
-    array_buf: Vec<u8>,
+    array_buf: Vec<u64>,
 }
 
 #[cfg(windows)]
@@ -173,7 +173,7 @@ pub struct TelemetryCollector {
 
     prev_proc_samples: HashMap<u32, u64>,
     prev_proc_time: Option<Instant>,
-    proc_query_buf: Vec<u8>,
+    proc_query_buf: Vec<u64>,
 
     #[cfg(windows)]
     cpu_pdh: Option<CpuPdhQuery>,
@@ -211,7 +211,7 @@ impl TelemetryCollector {
             prev_nic_time: None,
             prev_proc_samples: HashMap::new(),
             prev_proc_time: None,
-            proc_query_buf: vec![0u8; 256 * 1024],
+            proc_query_buf: Vec::new(),
             #[cfg(windows)]
             cpu_pdh: None,
             #[cfg(windows)]
@@ -241,7 +241,6 @@ impl TelemetryCollector {
         }
 
         let _ = self.sample_network();
-        self.prime_process_samples();
     }
 
     pub fn collect(&mut self) -> TelemetryState {
@@ -292,13 +291,14 @@ impl TelemetryCollector {
             .map(|t| now.saturating_duration_since(t).as_secs_f64() * 1000.0)
             .unwrap_or(0.0);
 
-        let current_snapshot = self.query_process_snapshot();
+        let current_snapshot = Self::query_process_snapshot(&mut self.proc_query_buf);
         let result = compute_top_processes_from_snapshots(
             &self.prev_proc_samples,
             &current_snapshot,
             elapsed_ms,
             self.cpu_threads,
             count,
+            |name| normalize_process_name(&String::from_utf16_lossy(name)),
         );
 
         self.prev_proc_samples.clear();
@@ -312,7 +312,7 @@ impl TelemetryCollector {
     }
 
     fn prime_process_samples(&mut self) {
-        let snapshot = self.query_process_snapshot();
+        let snapshot = Self::query_process_snapshot(&mut self.proc_query_buf);
         self.prev_proc_samples.clear();
         for proc_sample in snapshot {
             self.prev_proc_samples
@@ -405,13 +405,9 @@ impl TelemetryCollector {
             let mut gpu_decode = 0.0;
             if let Some(counter) = pdh.engine_util {
                 visit_pdh_double_array(counter.0, &mut pdh.array_buf, |name, val| {
-                    if !val.is_finite() || val <= 0.0 {
-                        return;
-                    }
-                    let lower = name.to_ascii_lowercase();
-                    if lower.contains("engtype_3d") {
+                    if contains_wide_ascii(name, b"engtype_3d") {
                         gpu_3d += val;
-                    } else if lower.contains("engtype_videodecode") {
+                    } else if contains_wide_ascii(name, b"engtype_videodecode") {
                         gpu_decode += val;
                     }
                 });
@@ -420,16 +416,12 @@ impl TelemetryCollector {
             let mut total_mem_bytes = 0.0;
             if let Some(counter) = pdh.mem_shared {
                 visit_pdh_double_array(counter.0, &mut pdh.array_buf, |_name, val| {
-                    if val.is_finite() && val > 0.0 {
-                        total_mem_bytes += val;
-                    }
+                    total_mem_bytes += val;
                 });
             }
             if let Some(counter) = pdh.mem_dedicated {
                 visit_pdh_double_array(counter.0, &mut pdh.array_buf, |_name, val| {
-                    if val.is_finite() && val > 0.0 {
-                        total_mem_bytes += val;
-                    }
+                    total_mem_bytes += val;
                 });
             }
 
@@ -547,50 +539,42 @@ impl TelemetryCollector {
         }
     }
 
-    fn query_process_snapshot(&mut self) -> Vec<RawProcessSample> {
+    fn query_process_snapshot(buf: &mut Vec<u64>) -> Vec<RawProcessSample<&[u16]>> {
         #[cfg(windows)]
         {
-            if self.proc_query_buf.len() < 64 * 1024 {
-                self.proc_query_buf.resize(256 * 1024, 0);
+            if buf.is_empty() {
+                buf.resize(256 * 1024 / size_of::<u64>(), 0);
             }
 
-            let mut return_len: u32 = 0;
-            loop {
-                let buf_len = self.proc_query_buf.len() as u32;
-                // SAFETY: `self.proc_query_buf` is a valid mutable byte buffer of length `buf_len`,
-                // and `return_len` is a valid out-pointer for `NtQuerySystemInformation`.
+            let valid_len = loop {
+                let buf_len = buf.len() * size_of::<u64>();
+                let mut return_len = 0;
+                // SAFETY: The u64 backing store is aligned and writable for buf_len bytes.
                 let status = unsafe {
                     NtQuerySystemInformation(
                         SYSTEM_PROCESS_INFORMATION_CLASS,
-                        self.proc_query_buf.as_mut_ptr().cast::<c_void>(),
-                        buf_len,
+                        buf.as_mut_ptr().cast::<c_void>(),
+                        buf_len as u32,
                         &mut return_len,
                     )
                 };
 
                 if status == STATUS_SUCCESS {
-                    break;
+                    break (return_len as usize).min(buf_len);
                 }
-                if status == STATUS_INFO_LENGTH_MISMATCH {
-                    let needed = (return_len as usize)
-                        .max(self.proc_query_buf.len().saturating_mul(2))
-                        .saturating_add(64 * 1024);
-                    if needed > MAX_PROC_BUFFER_BYTES {
-                        return Vec::new();
-                    }
-                    self.proc_query_buf.resize(needed, 0);
-                    continue;
+                if status != STATUS_INFO_LENGTH_MISMATCH {
+                    return Vec::new();
                 }
-                return Vec::new();
-            }
-
-            let valid_len = if (return_len as usize) > 0
-                && (return_len as usize) <= self.proc_query_buf.len()
-            {
-                return_len as usize
-            } else {
-                self.proc_query_buf.len()
+                let needed = (return_len as usize)
+                    .max(buf_len * 2)
+                    .saturating_add(64 * 1024);
+                if needed > MAX_PROC_BUFFER_BYTES {
+                    return Vec::new();
+                }
+                buf.resize(needed.div_ceil(size_of::<u64>()), 0);
             };
+            // SAFETY: The kernel filled at most valid_len bytes of the initialized allocation.
+            let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), valid_len) };
 
             let mut results = Vec::with_capacity(256);
             let mut offset = 0usize;
@@ -600,7 +584,7 @@ impl TelemetryCollector {
                 // SAFETY: We verified `offset + size_of::<NtSystemProcessInformation>() <= valid_len`,
                 // and `read_unaligned` safely handles any buffer alignment.
                 let info = unsafe {
-                    self.proc_query_buf
+                    bytes
                         .as_ptr()
                         .add(offset)
                         .cast::<NtSystemProcessInformation>()
@@ -609,8 +593,7 @@ impl TelemetryCollector {
 
                 let pid = info.unique_process_id as u32;
                 if pid > 0 {
-                    let raw_name = decode_unicode_string(&info.image_name);
-                    let name = normalize_process_name(&raw_name);
+                    let name = process_name_slice(bytes, &info.image_name).unwrap_or_default();
                     let cpu_100ns = (info.user_time.max(0) as u64)
                         .saturating_add(info.kernel_time.max(0) as u64);
                     results.push(RawProcessSample {
@@ -625,7 +608,7 @@ impl TelemetryCollector {
                     break;
                 }
                 let next = offset.saturating_add(info.next_entry_offset as usize);
-                if next <= offset {
+                if next < offset + entry_size {
                     break;
                 }
                 offset = next;
@@ -635,6 +618,7 @@ impl TelemetryCollector {
         }
         #[cfg(not(windows))]
         {
+            let _ = buf;
             Vec::new()
         }
     }
@@ -652,12 +636,13 @@ pub(crate) fn compute_cpu_percent_from_times(prev: (u64, u64, u64), curr: (u64, 
     clamp_finite((busy_delta as f64 / total_delta as f64) * 100.0, 0.0, 100.0)
 }
 
-pub(crate) fn compute_top_processes_from_snapshots(
+fn compute_top_processes_from_snapshots<Name>(
     prev_samples: &HashMap<u32, u64>,
-    current: &[RawProcessSample],
+    current: &[RawProcessSample<Name>],
     elapsed_ms: f64,
     cpu_threads: u32,
     count: usize,
+    decode_name: impl Fn(&Name) -> String,
 ) -> Vec<ProcessInfo> {
     let threads = f64::from(cpu_threads.max(1));
     let mut items = Vec::with_capacity(current.len());
@@ -675,23 +660,33 @@ pub(crate) fn compute_top_processes_from_snapshots(
             }
         }
 
-        items.push(ProcessInfo {
-            pid: proc_item.pid,
-            name: proc_item.name.clone(),
-            cpu_percent: safe_round(cpu_pct, 1),
-            ram_mb: safe_round(proc_item.working_set_bytes as f64 / BYTES_PER_MB, 1),
-        });
+        items.push((
+            proc_item,
+            safe_round(cpu_pct, 1),
+            safe_round(proc_item.working_set_bytes as f64 / BYTES_PER_MB, 1),
+        ));
     }
 
-    items.sort_by(|a, b| {
-        b.cpu_percent
-            .total_cmp(&a.cpu_percent)
-            .then_with(|| b.ram_mb.total_cmp(&a.ram_mb))
-            .then_with(|| a.pid.cmp(&b.pid))
-    });
-
-    items.truncate(count);
+    let compare = |a: &(&RawProcessSample<Name>, f64, f64),
+                   b: &(&RawProcessSample<Name>, f64, f64)| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.0.pid.cmp(&b.0.pid))
+    };
+    if count < items.len() {
+        items.select_nth_unstable_by(count, compare);
+        items.truncate(count);
+    }
+    items.sort_unstable_by(compare);
     items
+        .into_iter()
+        .map(|(sample, cpu_percent, ram_mb)| ProcessInfo {
+            pid: sample.pid,
+            name: decode_name(&sample.name),
+            cpu_percent,
+            ram_mb,
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -857,31 +852,35 @@ fn read_battery_status() -> (f64, bool, bool, i64) {
     let mut pwr = SYSTEM_POWER_STATUS::default();
     // SAFETY: `pwr` is a valid writable `SYSTEM_POWER_STATUS` struct.
     if unsafe { GetSystemPowerStatus(&mut pwr) }.is_ok() {
-        let ac_online = pwr.ACLineStatus == 1;
-        if pwr.BatteryFlag == 128 || pwr.BatteryFlag == 255 {
-            (100.0, false, ac_online, -1)
-        } else {
-            let pct = if pwr.BatteryLifePercent <= 100 {
-                f64::from(pwr.BatteryLifePercent)
-            } else {
-                100.0
-            };
-            let charging = (pwr.BatteryFlag & 8) != 0;
-            let life_sec = if pwr.BatteryLifeTime == u32::MAX {
-                -1
-            } else {
-                i64::from(pwr.BatteryLifeTime)
-            };
-            (pct, charging, ac_online, life_sec)
-        }
+        decode_battery_status(pwr)
     } else {
-        (100.0, false, true, -1)
+        (-1.0, false, true, -1)
     }
+}
+
+#[cfg(windows)]
+fn decode_battery_status(pwr: SYSTEM_POWER_STATUS) -> (f64, bool, bool, i64) {
+    if pwr.BatteryFlag == 255 || (pwr.BatteryFlag & 128) != 0 {
+        return (-1.0, false, true, -1);
+    }
+    let ac_online = pwr.ACLineStatus != 0;
+    let pct = if pwr.BatteryLifePercent <= 100 {
+        f64::from(pwr.BatteryLifePercent)
+    } else {
+        100.0
+    };
+    let charging = (pwr.BatteryFlag & 8) != 0;
+    let life_sec = if pwr.BatteryLifeTime == u32::MAX {
+        -1
+    } else {
+        i64::from(pwr.BatteryLifeTime)
+    };
+    (pct, charging, ac_online, life_sec)
 }
 
 #[cfg(not(windows))]
 fn read_battery_status() -> (f64, bool, bool, i64) {
-    (100.0, false, true, -1)
+    (-1.0, false, true, -1)
 }
 
 #[cfg(windows)]
@@ -1063,15 +1062,31 @@ fn decode_utf16_nul_terminated(slice: &[u16]) -> String {
 }
 
 #[cfg(windows)]
-fn decode_unicode_string(us: &UNICODE_STRING) -> String {
-    if us.Buffer.0.is_null() || us.Length == 0 {
-        return String::new();
+fn process_name_slice<'a>(bytes: &'a [u8], name: &UNICODE_STRING) -> Option<&'a [u16]> {
+    let address = name.Buffer.0 as usize;
+    let length = usize::from(name.Length);
+    let offset = address.checked_sub(bytes.as_ptr() as usize)?;
+    let end = offset.checked_add(length)?;
+    if address % size_of::<u16>() != 0
+        || length % size_of::<u16>() != 0
+        || name.Length > name.MaximumLength
+    {
+        return None;
     }
-    let char_count = (us.Length as usize) / 2;
-    // SAFETY: `us.Buffer` was populated by `NtQuerySystemInformation` inside our query buffer with
-    // `us.Length` bytes (`char_count` UTF-16 code units).
-    let slice = unsafe { std::slice::from_raw_parts(us.Buffer.0, char_count) };
-    String::from_utf16_lossy(slice)
+    let region = bytes.get(offset..end)?;
+    // SAFETY: The range is inside bytes and both the address and length are aligned for u16.
+    Some(unsafe {
+        std::slice::from_raw_parts(region.as_ptr().cast::<u16>(), length / size_of::<u16>())
+    })
+}
+
+#[cfg(windows)]
+fn contains_wide_ascii(name: &[u16], needle: &[u8]) -> bool {
+    name.windows(needle.len()).any(|window| {
+        window.iter().zip(needle).all(|(&wide, ascii)| {
+            u8::try_from(wide).is_ok_and(|byte| byte.eq_ignore_ascii_case(ascii))
+        })
+    })
 }
 
 #[cfg(windows)]
@@ -1129,7 +1144,7 @@ fn init_gpu_pdh() -> Option<GpuPdhQuery> {
         engine_util,
         mem_dedicated,
         mem_shared,
-        array_buf: Vec::with_capacity(16 * 1024),
+        array_buf: Vec::new(),
     })
 }
 
@@ -1154,9 +1169,9 @@ fn read_pdh_double(counter: isize) -> Option<f64> {
 }
 
 #[cfg(windows)]
-fn visit_pdh_double_array<F>(counter: isize, buf: &mut Vec<u8>, mut visitor: F)
+fn visit_pdh_double_array<F>(counter: isize, buf: &mut Vec<u64>, mut visitor: F)
 where
-    F: FnMut(&str, f64),
+    F: FnMut(&[u16], f64),
 {
     let mut buf_size: u32 = 0;
     let mut item_count: u32 = 0;
@@ -1174,15 +1189,15 @@ where
         return;
     }
 
-    let needed = (buf_size as usize).saturating_add(size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>());
+    let needed = (buf_size as usize).div_ceil(size_of::<u64>());
     if buf.len() < needed {
         buf.resize(needed, 0);
     }
 
-    let mut actual_size = buf.len() as u32;
+    let byte_capacity = buf.len() * size_of::<u64>();
+    let mut actual_size = byte_capacity as u32;
     item_count = 0;
-    // SAFETY: `buf` is at least `actual_size` bytes long and properly aligned on `Vec<u8>` heap
-    // allocation for `PDH_FMT_COUNTERVALUE_ITEM_W` (max alignment 8 on x64).
+    // SAFETY: The u64 allocation is writable and aligned for PDH counter items.
     let status = unsafe {
         PdhGetFormattedCounterArrayW(
             counter,
@@ -1192,7 +1207,7 @@ where
             Some(buf.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>()),
         )
     };
-    if status != 0 || item_count == 0 {
+    if status != 0 || item_count == 0 || actual_size as usize > byte_capacity {
         return;
     }
 
@@ -1212,15 +1227,31 @@ where
         {
             continue;
         }
-        let name = if item.szName.0.is_null() {
-            String::new()
-        } else {
-            // SAFETY: `item.szName` is a null-terminated UTF-16 string inside `buf` written by PDH.
-            unsafe { item.szName.to_string().unwrap_or_default() }
-        };
-        // SAFETY: `PDH_FMT_DOUBLE` was requested so `doubleValue` is the active union field.
+        // SAFETY: PDH_FMT_DOUBLE selects the doubleValue union field.
         let val = unsafe { item.FmtValue.Anonymous.doubleValue };
-        visitor(&name, val);
+        if !val.is_finite() || val <= 0.0 {
+            continue;
+        }
+        let base = buf.as_ptr().cast::<u16>();
+        let address = item.szName.0 as usize;
+        let name = address
+            .checked_sub(base as usize)
+            .and_then(|offset| {
+                let end = actual_size as usize;
+                if offset < count * size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>()
+                    || offset >= end
+                    || offset % size_of::<u16>() != 0
+                {
+                    return None;
+                }
+                // SAFETY: The aligned subrange is wholly inside the initialized PDH buffer.
+                let tail =
+                    unsafe { std::slice::from_raw_parts(base.add(offset / 2), (end - offset) / 2) };
+                let nul = tail.iter().position(|&unit| unit == 0)?;
+                Some(&tail[..nul])
+            })
+            .unwrap_or_default();
+        visitor(name, val);
     }
 }
 
@@ -1233,7 +1264,7 @@ struct TelemetryServiceControl {
 
 pub struct TelemetryService {
     control: Arc<(Mutex<TelemetryServiceControl>, Condvar)>,
-    worker: Option<JoinHandle<()>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl TelemetryService {
@@ -1316,7 +1347,10 @@ impl TelemetryService {
             })
             .ok();
 
-        Self { control, worker }
+        Self {
+            control,
+            worker: Mutex::new(worker),
+        }
     }
 
     pub fn set_interval(&self, interval_ms: u64, paused: bool) {
@@ -1346,21 +1380,71 @@ impl TelemetryService {
             state.shutdown = true;
             cvar.notify_all();
         }
+        let worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(worker) = worker {
+            if worker.thread().id() != thread::current().id() {
+                let _ = worker.join();
+            }
+        }
     }
 }
 
 impl Drop for TelemetryService {
     fn drop(&mut self) {
         self.shutdown();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn absent_or_unknown_battery_never_reports_offline_ac() {
+        for battery_flag in [128, 255] {
+            assert_eq!(
+                decode_battery_status(SYSTEM_POWER_STATUS {
+                    ACLineStatus: 0,
+                    BatteryFlag: battery_flag,
+                    ..Default::default()
+                }),
+                (-1.0, false, true, -1)
+            );
+        }
+        assert_eq!(
+            decode_battery_status(SYSTEM_POWER_STATUS {
+                ACLineStatus: 0,
+                BatteryFlag: 2,
+                BatteryLifePercent: 35,
+                BatteryLifeTime: 600,
+                ..Default::default()
+            }),
+            (35.0, false, false, 600)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_name_slice_rejects_misaligned_and_out_of_bounds_pointers() {
+        let text = [u16::from(b'x'); 4];
+        let bytes =
+            unsafe { std::slice::from_raw_parts(text.as_ptr().cast::<u8>(), size_of_val(&text)) };
+        let mut name = UNICODE_STRING {
+            Length: 4,
+            MaximumLength: 4,
+            Buffer: windows::core::PWSTR(text.as_ptr().cast_mut()),
+        };
+        assert_eq!(process_name_slice(bytes, &name), Some(&text[..2]));
+        name.Buffer = windows::core::PWSTR(bytes.as_ptr().wrapping_add(1).cast_mut().cast());
+        assert_eq!(process_name_slice(bytes, &name), None);
+        name.Buffer = windows::core::PWSTR(text.as_ptr().wrapping_add(3).cast_mut());
+        assert_eq!(process_name_slice(bytes, &name), None);
+    }
 
     #[test]
     fn cpu_percent_calculation_handles_idle_busy_and_zero_delta() {
@@ -1410,7 +1494,7 @@ mod tests {
             },
         ];
 
-        let top = compute_top_processes_from_snapshots(&prev, &curr, 1000.0, 4, 3);
+        let top = compute_top_processes_from_snapshots(&prev, &curr, 1000.0, 4, 3, String::clone);
         assert_eq!(top.len(), 3);
         assert_eq!(top[0].pid, 20);
         assert!((top[0].cpu_percent - 20.0).abs() < 1e-6);
@@ -1541,7 +1625,7 @@ mod tests {
         assert!(!procs.is_empty());
         assert!(procs.iter().any(|p| p.ram_mb > 0.0));
         // Verify NtQuerySystemInformation layout decoded our own process properly
-        let all_procs = collector.query_process_snapshot();
+        let all_procs = TelemetryCollector::query_process_snapshot(&mut collector.proc_query_buf);
         let my_pid = std::process::id();
         let me = all_procs.iter().find(|p| p.pid == my_pid);
         assert!(

@@ -9,12 +9,12 @@ use std::mem::size_of;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use windows::core::{PCSTR, PCWSTR};
+use windows::core::{w, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::GetTickCount64;
@@ -44,7 +44,7 @@ const REGISTRY_PATH_SEARCH: &str = r"Software\Microsoft\Windows\CurrentVersion\S
 const VALUE_TASKBAR_AL: &str = "TaskbarAl";
 const VALUE_SEARCHBOX_MODE: &str = "SearchboxTaskbarMode";
 
-const REFRESH_INTERVAL_MS: u64 = 800;
+const REFRESH_INTERVAL_MS: u64 = 2500;
 const DEFAULT_PEEK_DURATION_MS: u32 = 8000;
 const MIN_PEEK_DURATION_MS: u32 = 1000;
 const MAX_PEEK_DURATION_MS: u32 = 60_000;
@@ -282,13 +282,7 @@ impl TaskbarManager {
             }
 
             guard.current_style = style;
-            if style != TaskbarStyle::Default {
-                guard.accent_modified = true;
-                apply_accent_to_all_taskbars(style);
-            } else if guard.accent_modified {
-                apply_accent_to_all_taskbars(TaskbarStyle::Default);
-                guard.accent_modified = false;
-            }
+            apply_visible_accent(&mut guard);
 
             let desired_al = if center_align {
                 1
@@ -380,9 +374,7 @@ impl TaskbarManager {
             }
         }
 
-        if guard.current_style != TaskbarStyle::Default {
-            apply_accent_to_all_taskbars(guard.current_style);
-        }
+        apply_visible_accent(&mut guard);
 
         ensure_refresh_thread_locked(&self.shared, &mut guard);
         self.shared.condvar.notify_all();
@@ -602,12 +594,15 @@ fn ensure_watchdog_spawned_locked(inner: &mut TaskbarInner) -> bool {
         let _ = CloseHandle(ready_handle);
     }
 
-    let watchdog = WatchdogHandle {
+    let mut watchdog = WatchdogHandle {
         cancel_event_raw: cancel_handle.0 as isize,
         child: child.ok(),
     };
     if ready {
         inner.watchdog = Some(watchdog);
+    } else if let Some(mut child) = watchdog.child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
     ready
 }
@@ -642,9 +637,17 @@ fn refresh_guard_loop(shared: Arc<TaskbarShared>) {
             continue;
         }
 
+        let delay = if guard.peek_active {
+            let remaining = guard
+                .peek_until_tick
+                .saturating_sub(unsafe { GetTickCount64() });
+            REFRESH_INTERVAL_MS.min(remaining)
+        } else {
+            REFRESH_INTERVAL_MS
+        };
         let wait_res = shared
             .condvar
-            .wait_timeout(guard, Duration::from_millis(REFRESH_INTERVAL_MS));
+            .wait_timeout(guard, Duration::from_millis(delay));
         guard = match wait_res {
             Ok((g, _)) => g,
             Err(e) => e.into_inner().0,
@@ -658,9 +661,7 @@ fn refresh_guard_loop(shared: Arc<TaskbarShared>) {
             // SAFETY: `GetTickCount64` is a monotonic tick query.
             let now = unsafe { GetTickCount64() };
             if now < guard.peek_until_tick {
-                if guard.current_style != TaskbarStyle::Default {
-                    apply_accent_to_all_taskbars(guard.current_style);
-                }
+                apply_visible_accent(&mut guard);
                 continue;
             }
 
@@ -696,9 +697,17 @@ fn refresh_guard_loop(shared: Arc<TaskbarShared>) {
             }
         }
 
-        if guard.current_style != TaskbarStyle::Default {
-            apply_accent_to_all_taskbars(guard.current_style);
-        }
+        apply_visible_accent(&mut guard);
+    }
+}
+
+fn apply_visible_accent(inner: &mut TaskbarInner) {
+    if inner.tray_hidden && !inner.peek_active {
+        return;
+    }
+    if inner.current_style != TaskbarStyle::Default || inner.accent_modified {
+        apply_accent_to_all_taskbars(inner.current_style);
+        inner.accent_modified = inner.current_style != TaskbarStyle::Default;
     }
 }
 
@@ -740,6 +749,17 @@ pub fn restore_taskbar_state(
 /// Locates the real `explorer.exe` `Shell_TrayWnd` taskbar handle, skipping any
 /// in-process proxy windows with the same class name.
 pub fn find_explorer_taskbar_hwnd() -> HWND {
+    static EXPLORER_TASKBAR: AtomicIsize = AtomicIsize::new(0);
+    let cached = HWND(EXPLORER_TASKBAR.load(Ordering::Relaxed) as *mut c_void);
+    if !cached.0.is_null() && unsafe { IsWindow(cached).as_bool() } {
+        return cached;
+    }
+    let hwnd = resolve_explorer_taskbar_hwnd();
+    EXPLORER_TASKBAR.store(hwnd.0 as isize, Ordering::Relaxed);
+    hwnd
+}
+
+fn resolve_explorer_taskbar_hwnd() -> HWND {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -747,21 +767,15 @@ pub fn find_explorer_taskbar_hwnd() -> HWND {
     };
     use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
-    let class_wide: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
     let self_pid = std::process::id();
     let mut cur = HWND::default();
     let mut fallback = HWND::default();
 
     for _ in 0..32 {
-        // SAFETY: `class_wide` is NUL-terminated UTF-16; `FindWindowExW` walks top-level windows.
+        // SAFETY: FindWindowExW walks top-level windows using a static UTF-16 class name.
         cur = unsafe {
-            FindWindowExW(
-                HWND::default(),
-                cur,
-                PCWSTR(class_wide.as_ptr()),
-                PCWSTR::null(),
-            )
-            .unwrap_or_else(|_| HWND::default())
+            FindWindowExW(HWND::default(), cur, w!("Shell_TrayWnd"), PCWSTR::null())
+                .unwrap_or_else(|_| HWND::default())
         };
         if cur.0.is_null() {
             break;
@@ -923,18 +937,21 @@ fn build_accent_policy(style: TaskbarStyle) -> AccentPolicy {
 }
 
 fn resolve_set_window_composition_attribute() -> Option<SetWindowCompositionAttributeFn> {
-    let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
-    // SAFETY: `user32.dll` is already loaded in every GUI/Win32 process; looking up the
-    // undocumented `SetWindowCompositionAttribute` procedure address avoids static MinGW link issues.
-    unsafe {
-        let module = GetModuleHandleW(PCWSTR(user32.as_ptr())).ok()?;
-        let proc = GetProcAddress(
-            module,
-            PCSTR(c"SetWindowCompositionAttribute".as_ptr().cast()),
-        )?;
-        let func: SetWindowCompositionAttributeFn = std::mem::transmute(proc);
-        Some(func)
-    }
+    static SET_ATTRIBUTE: OnceLock<Option<SetWindowCompositionAttributeFn>> = OnceLock::new();
+    *SET_ATTRIBUTE.get_or_init(|| {
+        // SAFETY: user32.dll is loaded for the lifetime of the process. Its exported
+        // procedure has the SetWindowCompositionAttributeFn signature.
+        unsafe {
+            let module = GetModuleHandleW(w!("user32.dll")).ok()?;
+            let proc = GetProcAddress(
+                module,
+                PCSTR(c"SetWindowCompositionAttribute".as_ptr().cast()),
+            )?;
+            Some(std::mem::transmute::<_, SetWindowCompositionAttributeFn>(
+                proc,
+            ))
+        }
+    })
 }
 
 fn apply_accent_to_all_taskbars(style: TaskbarStyle) {
