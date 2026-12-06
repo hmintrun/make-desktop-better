@@ -3,8 +3,6 @@ node_modules/
 
 # Build outputs & native binaries
 dist/
-dist-electron/
-native/bin/
 /target/
 src-tauri/target/
 src-tauri/gen/schemas/

@@ -1,5 +1,3 @@
-import * as fs from 'fs';
-import * as path from 'path';
 import React from 'react';
 import { MotionConfig } from 'framer-motion';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -74,17 +72,6 @@ function makeInitialStatePayload(): InitialStatePayload {
   };
 }
 
-describe('TypeScript Shared Schema Parity', () => {
-  it('keeps src/lib/types.ts and src/lib/types.electron.d.ts 100% byte-for-byte identical', () => {
-    const rootDir = path.resolve(__dirname, '..');
-    const typesBytes = fs.readFileSync(path.join(rootDir, 'src/lib/types.ts'));
-    const electronTypesBytes = fs.readFileSync(path.join(rootDir, 'src/lib/types.electron.d.ts'));
-
-    expect(typesBytes.length).toBeGreaterThan(0);
-    expect(Buffer.compare(typesBytes, electronTypesBytes)).toBe(0);
-  });
-});
-
 describe('Tauri v2 Frontend Bridge (src/lib/tauri-api.ts)', () => {
   beforeEach(() => {
     invokeMock.mockReset();
@@ -103,17 +90,17 @@ describe('Tauri v2 Frontend Bridge (src/lib/tauri-api.ts)', () => {
     window.location.hash = '';
   });
 
-  it('detects Tauri v2 strictly via __TAURI_INTERNALS__ without clobbering Electron preload or browser preview', () => {
+  it('detects Tauri v2 strictly via __TAURI_INTERNALS__ without clobbering an existing liquidAPI or browser preview', () => {
     // 1. Plain browser (#/preview) -> stays undefined
     expect(initTauriLiquidAPI()).toBe(false);
     expect(window.liquidAPI).toBeUndefined();
 
-    // 2. Electron preload already attached window.liquidAPI -> never overwritten
-    const electronStub = { getInitialState: vi.fn() } as unknown as LiquidAPI;
-    window.liquidAPI = electronStub;
+    // 2. Pre-attached window.liquidAPI stub -> never overwritten
+    const existingStub = { getInitialState: vi.fn() } as unknown as LiquidAPI;
+    window.liquidAPI = existingStub;
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
     expect(initTauriLiquidAPI()).toBe(false);
-    expect(window.liquidAPI).toBe(electronStub);
+    expect(window.liquidAPI).toBe(existingStub);
 
     // 3. Tauri v2 WebView -> attaches synchronously
     delete window.liquidAPI;
@@ -394,6 +381,34 @@ describe('Tauri v2 Frontend Bridge (src/lib/tauri-api.ts)', () => {
     await Promise.resolve();
     expect(deferredUnlisten).toHaveBeenCalledTimes(1);
   });
+
+  it('handles idempotent double-unlisten, listen() rejections, and fire-and-forget IPC failures gracefully', async () => {
+    const unlistenSpy = vi.fn();
+    listenMock.mockResolvedValueOnce(unlistenSpy);
+
+    const api = createTauriLiquidAPI();
+    const unsub = api.onTelemetry(vi.fn());
+    await Promise.resolve();
+
+    // Calling unsubscribe multiple times only invokes Tauri's unlisten once
+    unsub();
+    unsub();
+    expect(unlistenSpy).toHaveBeenCalledTimes(1);
+
+    // Rejected listen() subscription must not surface an unhandled rejection
+    listenMock.mockRejectedValueOnce(new Error('Tauri event bridge unavailable'));
+    const unsubFailed = api.onWeather(vi.fn());
+    await Promise.resolve();
+    expect(() => unsubFailed()).not.toThrow();
+
+    // Fire-and-forget invoke rejections are swallowed cleanly across control commands
+    invokeMock.mockRejectedValue(new Error('Window closing'));
+    expect(() => api.setIgnoreMouse('dock', false)).not.toThrow();
+    expect(() => api.dockAction('openStart')).not.toThrow();
+    expect(() => api.systemControl?.('openWifi')).not.toThrow();
+    expect(() => api.reportInteractiveRects?.('island', [])).not.toThrow();
+    await Promise.resolve();
+  });
 });
 
 describe('Fast-Path Wallpaper Blur & O(1) Dominant Color', () => {
@@ -405,7 +420,7 @@ describe('Fast-Path Wallpaper Blur & O(1) Dominant Color', () => {
     cleanup();
   });
 
-  it('builds exact Rust liquid-asset preblurred URLs and ignores Electron/preview URLs', () => {
+  it('builds exact Rust liquid-asset preblurred URLs and ignores non-Tauri/preview URLs', () => {
     expect(
       buildRustBlurredWallpaperUrl(
         'http://liquid-asset.localhost/wallpaper/current?v=9a8b7c',

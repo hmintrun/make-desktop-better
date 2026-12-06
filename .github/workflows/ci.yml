@@ -28,36 +28,38 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
-      - name: Install dependencies
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Node dependencies
         run: npm ci
 
-      - name: Verify shared TypeScript declaration parity
-        shell: pwsh
-        run: |
-          $typesHash = (Get-FileHash src/lib/types.ts).Hash
-          $declHash = (Get-FileHash src/lib/types.electron.d.ts).Hash
-          if ($typesHash -ne $declHash) {
-            throw "SHA-256 mismatch: src/lib/types.ts ($typesHash) != src/lib/types.electron.d.ts ($declHash)"
-          }
-          Write-Host "Verified SHA-256 parity: $typesHash"
-
-      - name: Typecheck (Renderer & Electron Main)
+      - name: Typecheck TypeScript
         run: npm run typecheck
 
       - name: Run unit & component tests
         run: npm test
 
-      - name: Build production bundle & native Win32 bridge
+      - name: Check Rust formatting
+        run: cargo fmt --all --check
+
+      - name: Build production renderer & Tauri release binary
         run: npm run build
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace --locked
 
       - name: Verify build artifacts
         shell: pwsh
         run: |
           $artifacts = @(
-            'native/bin/LiquidBridge.exe',
-            'dist-electron/main.js',
-            'dist-electron/preload.js',
-            'dist/index.html'
+            'dist/index.html',
+            'target/release/liquid-desktop-studio.exe'
           )
           foreach ($artifact in $artifacts) {
             if (-not (Test-Path -LiteralPath $artifact)) {
@@ -69,12 +71,3 @@ jobs:
             }
             Write-Host ("Verified {0} ({1:N0} bytes)" -f $artifact, $item.Length)
           }
-
-      - name: Check Rust formatting
-        run: cargo fmt --all --check
-
-      - name: Test Rust and Windows integrations
-        run: cargo test --workspace --locked
-
-      - name: Build Tauri release
-        run: npm run build:rust

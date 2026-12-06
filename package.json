@@ -7,24 +7,21 @@
   "engines": {
     "node": ">=22.12.0"
   },
-  "main": "dist-electron/main.js",
   "scripts": {
-    "install:electron": "install-electron",
-    "build:bridge": "powershell -ExecutionPolicy Bypass -File native/build-bridge.ps1",
-    "build:electron": "tsc -p tsconfig.electron.json",
     "build:renderer": "node scripts/build-renderer.cjs",
-    "build": "npm run install:electron && npm run build:bridge && npm run build:electron && npm run build:renderer -- --if-needed",
-    "dev": "concurrently -k \"vite --port 5173\" \"wait-on http://127.0.0.1:5173 && tsc -p tsconfig.electron.json && electron . --liquid-dev\"",
+    "build": "npm run build:renderer -- --if-needed && cargo build --manifest-path src-tauri/Cargo.toml --release --locked",
+    "dev": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-studio.ps1 -Dev",
     "start": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-studio.ps1",
     "launch": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-studio.ps1 -Background",
     "stop": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-studio.ps1 -StopOnly",
-    "dev:rust": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-rust-studio.ps1 -Dev",
-    "build:rust": "npm run build:renderer -- --if-needed && cargo build --manifest-path src-tauri/Cargo.toml --release --locked",
-    "start:rust": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-rust-studio.ps1",
-    "launch:rust": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-rust-studio.ps1 -Background",
-    "stop:rust": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-rust-studio.ps1 -StopOnly",
-    "bench:rust": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench-compare.ps1",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "bench": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench.ps1",
+    "dev:rust": "npm run dev",
+    "build:rust": "npm run build",
+    "start:rust": "npm start",
+    "launch:rust": "npm run launch",
+    "stop:rust": "npm run stop",
+    "bench:rust": "npm run bench",
+    "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
   "dependencies": {
@@ -41,13 +38,10 @@
     "@types/react": "^19.0.10",
     "@types/react-dom": "^19.0.4",
     "@vitejs/plugin-react": "^4.3.4",
-    "concurrently": "^9.1.2",
-    "electron": "^45.5.0",
     "jsdom": "^26.0.0",
     "tailwindcss": "^4.0.9",
     "typescript": "^5.7.3",
     "vite": "^6.2.0",
-    "vitest": "^4.1.12",
-    "wait-on": "^8.0.3"
+    "vitest": "^4.1.12"
   }
 }
