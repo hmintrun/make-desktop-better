@@ -413,6 +413,16 @@ pub struct DockRunningWindow {
 pub struct DockAppsSnapshot {
     pub pinned: Vec<DockPinnedItem>,
     pub running: Vec<DockRunningWindow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notifications: Vec<DockAppNotification>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DockAppNotification {
+    pub id: u32,
+    pub app_id: String,
+    pub app_name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -665,6 +675,22 @@ pub struct WidgetPosition {
     pub x: i32,
     pub y: i32,
     pub visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<i32>,
+}
+
+impl WidgetPosition {
+    pub const fn new(x: i32, y: i32, visible: bool) -> Self {
+        Self {
+            x,
+            y,
+            visible,
+            width: None,
+            height: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -676,6 +702,10 @@ pub struct WidgetPositionPatch {
     pub y: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f64>,
 }
 
 pub type WidgetLayout = BTreeMap<WidgetId, WidgetPosition>;

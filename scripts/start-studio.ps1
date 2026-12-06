@@ -2,7 +2,8 @@
 param(
     [switch]$Dev,
     [switch]$Background,
-    [switch]$StopOnly
+    [switch]$StopOnly,
+    [switch]$ForceBuild
 )
 
 $ErrorActionPreference = 'Stop'
@@ -250,14 +251,54 @@ if ($Dev) {
 }
 
 $rustReleaseExe = Join-Path $rootDir 'target\release\liquid-desktop-studio.exe'
-Push-Location -LiteralPath $rootDir
-try {
-    & $npmCmd run build
-    if ($LASTEXITCODE -ne 0) {
-        throw "Build failed with exit code $LASTEXITCODE."
+$rendererHtml = Join-Path $rootDir 'dist\index.html'
+
+function Test-StudioArtifactsUpToDate {
+    if (-not (Test-Path -LiteralPath $rustReleaseExe) -or -not (Test-Path -LiteralPath $rendererHtml)) {
+        return $false
     }
-} finally {
-    Pop-Location
+    $exeTime = (Get-Item -LiteralPath $rustReleaseExe).LastWriteTimeUtc
+    $htmlTime = (Get-Item -LiteralPath $rendererHtml).LastWriteTimeUtc
+    $artifactTime = if ($exeTime -lt $htmlTime) { $exeTime } else { $htmlTime }
+
+    $rootFiles = @('Cargo.toml', 'Cargo.lock', 'package.json', 'index.html', 'vite.config.ts')
+    foreach ($rf in $rootFiles) {
+        $full = Join-Path $rootDir $rf
+        if ((Test-Path -LiteralPath $full) -and ((Get-Item -LiteralPath $full).LastWriteTimeUtc -gt $artifactTime)) {
+            return $false
+        }
+    }
+    foreach ($sub in @('src', 'src-tauri\src', 'rust\crates')) {
+        $dir = Join-Path $rootDir $sub
+        if (Test-Path -LiteralPath $dir) {
+            $newer = Get-ChildItem -LiteralPath $dir -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.LastWriteTimeUtc -gt $artifactTime } |
+                Select-Object -First 1
+            if ($null -ne $newer) {
+                return $false
+            }
+        }
+    }
+    return $true
+}
+
+if ($ForceBuild -or -not (Test-StudioArtifactsUpToDate)) {
+    Push-Location -LiteralPath $rootDir
+    try {
+        if (-not (Test-Path -LiteralPath (Join-Path $rootDir 'node_modules\.bin\vite.cmd'))) {
+            Write-Host "[Liquid Desktop Studio] Installing frontend dependencies..."
+            & $npmCmd install
+            if ($LASTEXITCODE -ne 0) {
+                throw "npm install failed with exit code $LASTEXITCODE."
+            }
+        }
+        & $npmCmd run build
+        if ($LASTEXITCODE -ne 0) {
+            throw "Build failed with exit code $LASTEXITCODE."
+        }
+    } finally {
+        Pop-Location
+    }
 }
 
 if (-not (Test-Path -LiteralPath $rustReleaseExe)) {

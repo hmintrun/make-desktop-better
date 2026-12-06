@@ -122,11 +122,11 @@ describe('Tauri v2 Frontend Bridge (src/lib/tauri-api.ts)', () => {
       patch: { layoutLocked: true },
     });
 
-    await api.updateWidgetPosition('1', 'spotify', { x: 48, y: 96 });
+    await api.updateWidgetPosition('1', 'spotify', { x: 48, y: 96, width: 486, height: 255 });
     expect(invokeMock).toHaveBeenLastCalledWith('update_widget_position', {
       displayKey: '1',
       widgetId: 'spotify',
-      pos: { x: 48, y: 96 },
+      pos: { x: 48, y: 96, width: 486, height: 255 },
     });
 
     await api.resetLayout();
@@ -538,11 +538,14 @@ describe('WebView2 Interactive Hit-Test Rect Reporting across Views', () => {
     delete window.liquidAPI;
   });
 
-  it('reports inflated widget rects, studio-off empty rects, and input-focus full-window rect in DesktopView', async () => {
+  it('resizes and moves desktop widgets, reports their hit areas, and respects layout lock', async () => {
     const initial = makeInitialStatePayload();
+    const layout = initial.config.layoutsByDisplay[String(initial.activeDisplay.id)];
+    layout.spotify = { x: 101, y: 119, width: 510, height: 310, visible: true };
     let configCb: ((cfg: InitialStatePayload['config']) => void) | null = null;
     let runtimeCb: ((rt: InitialStatePayload['runtime']) => void) | null = null;
     const reportRectsMock = vi.fn();
+    const updateWidgetPosition = vi.fn().mockResolvedValue(initial.config);
 
     window.liquidAPI = {
       ...createTauriLiquidAPI(),
@@ -567,11 +570,12 @@ describe('WebView2 Interactive Hit-Test Rect Reporting across Views', () => {
       onOpenSettings: () => () => {},
       onDockApps: () => () => {},
       reportInteractiveRects: reportRectsMock,
+      updateWidgetPosition,
       setIgnoreMouse: vi.fn(),
       setFocusable: vi.fn(),
     };
 
-    render(
+    const { container } = render(
       React.createElement(
         MotionConfig,
         { reducedMotion: 'always' },
@@ -580,13 +584,64 @@ describe('WebView2 Interactive Hit-Test Rect Reporting across Views', () => {
     );
 
     await waitFor(() => {
-      expect(reportRectsMock).toHaveBeenCalled();
+      expect(reportRectsMock.mock.calls.at(-1)?.[1][0]).toEqual({
+        x: 95,
+        y: 113,
+        width: 522,
+        height: 322,
+      });
     });
 
     // All 5 widgets are visible in showcase layout -> 5 rects reported
     const lastDesktopCall = reportRectsMock.mock.calls.at(-1)!;
     expect(lastDesktopCall[0]).toBe('desktop');
     expect(lastDesktopCall[1]).toHaveLength(5);
+
+    const widget = container.querySelector<HTMLDivElement>('[data-widget-id="spotify"]')!;
+    const handle = widget.querySelector('[data-resize-corner="bottom-right"]')!;
+    const desktop = container.firstElementChild!;
+    widget.setPointerCapture = vi.fn();
+    widget.hasPointerCapture = () => true;
+    widget.releasePointerCapture = vi.fn();
+    const sendPointer = (target: Element, type: string, clientX: number, clientY: number) => {
+      const event = new MouseEvent(type, { bubbles: true, clientX, clientY, button: 0 });
+      Object.defineProperty(event, 'pointerId', { value: 1 });
+      fireEvent(target, event);
+    };
+
+    sendPointer(handle, 'pointerdown', 608, 426);
+    sendPointer(desktop, 'pointermove', 631, 457);
+    expect(widget.style.width).toBe('533px');
+    expect(widget.style.height).toBe('341px');
+    expect(reportRectsMock.mock.calls.at(-1)?.[1]).toHaveLength(1);
+    sendPointer(desktop, 'pointerup', 631, 457);
+    expect(updateWidgetPosition).toHaveBeenLastCalledWith('1', 'spotify', {
+      x: 101,
+      y: 119,
+      width: 533,
+      height: 341,
+    });
+    expect(reportRectsMock.mock.calls.at(-1)?.[1][0]).toEqual({
+      x: 95,
+      y: 113,
+      width: 545,
+      height: 353,
+    });
+
+    sendPointer(widget, 'pointerdown', 140, 161);
+    sendPointer(widget, 'pointermove', 179, 190);
+    sendPointer(widget, 'pointercancel', 179, 190);
+    expect(widget.style.left).toBe('101px');
+    expect(updateWidgetPosition).toHaveBeenCalledTimes(1);
+    sendPointer(widget, 'pointerdown', 140, 161);
+    sendPointer(widget, 'pointerup', 179, 190);
+    expect(updateWidgetPosition).toHaveBeenLastCalledWith('1', 'spotify', { x: 140, y: 148 });
+
+    act(() => configCb?.({ ...initial.config, layoutLocked: true }));
+    expect(widget.querySelector('[data-resize-corner]')).toBeNull();
+    sendPointer(widget, 'pointerdown', 140, 161);
+    sendPointer(widget, 'pointerup', 179, 190);
+    expect(updateWidgetPosition).toHaveBeenCalledTimes(2);
 
     // Focusing the StudyFocus todo input reports full viewport rect
     const todoInput = screen.getByRole('textbox');
@@ -747,6 +802,64 @@ describe('WebView2 Interactive Hit-Test Rect Reporting across Views', () => {
 describe('Dock app attention', () => {
   afterEach(cleanup);
 
+  it('shows Windows notifications until the last one is removed or acknowledged', () => {
+    const { config, runtime } = makeInitialStatePayload();
+    const discord = {
+      hwnd: '1',
+      pid: 1,
+      processName: 'Discord',
+      exePath: 'Discord.exe',
+      title: 'Discord',
+      isActive: false,
+      isMinimized: true,
+    };
+    const zalo = { id: 'zalo', name: 'Zalo', targetPath: 'Zalo.exe' };
+    const notifications = [
+      { id: 10, appId: 'com.vng.zalo', appName: '' },
+      { id: 11, appId: 'com.vng.zalo', appName: '' },
+      { id: 12, appId: 'com.squirrel.Discord.Discord', appName: 'Discord' },
+    ];
+    const onDockAction = vi.fn();
+    const props: LiquidGlassDockProps = {
+      config: { ...config, dock: { ...config.dock, pinnedItems: [zalo], showRunningApps: true } },
+      runtime: { ...runtime, effectivePerformanceMode: 'balanced', frozen: false },
+      dockApps: { pinned: [], running: [discord], notifications },
+      visibilityState: 'visible',
+      theme: 'dark',
+      onDockAction,
+      onUpdateDockConfig: vi.fn(),
+      onHoverInteractive: vi.fn(),
+    };
+    const { rerender } = render(React.createElement(LiquidGlassDock, props));
+    const attention = (name: RegExp) =>
+      screen
+        .getByRole('button', { name })
+        .querySelector('.liquid-dock-icon-art')
+        ?.getAttribute('data-attention');
+    const update = (next: typeof notifications) =>
+      rerender(
+        React.createElement(LiquidGlassDock, {
+          ...props,
+          dockApps: { ...props.dockApps, notifications: next },
+        }),
+      );
+
+    expect(attention(/^Zalo/i)).toBe('bounce');
+    expect(attention(/^Discord/i)).toBe('bounce');
+    update(notifications.slice(1));
+    expect(attention(/^Zalo/i)).toBe('bounce');
+    update(notifications.slice(2));
+    expect(attention(/^Zalo/i)).toBeNull();
+    expect(attention(/^Discord/i)).toBe('bounce');
+
+    fireEvent.click(screen.getByRole('button', { name: /^Discord/i }));
+    expect(onDockAction).toHaveBeenCalledWith('activate', expect.objectContaining({ hwnd: '1' }));
+    update(notifications.slice(2));
+    expect(attention(/^Discord/i)).toBeNull();
+    update([...notifications.slice(2), { ...notifications[2], id: 13 }]);
+    expect(attention(/^Discord/i)).toBe('bounce');
+  });
+
   it('opens the window requesting attention and only dismisses the acknowledged notification', () => {
     const { config, runtime } = makeInitialStatePayload();
     const discord = {
@@ -789,11 +902,13 @@ describe('Dock app attention', () => {
     rerender(React.createElement(LiquidGlassDock, newNotification));
     expect(attention()).toBe('bounce');
 
-    rerender(React.createElement(LiquidGlassDock, {
-      ...newNotification,
-      runtime: { ...props.runtime, effectivePerformanceMode: 'ultraLight' },
-    }));
-    expect(attention()).toBe('still');
+    rerender(
+      React.createElement(LiquidGlassDock, {
+        ...newNotification,
+        runtime: { ...props.runtime, effectivePerformanceMode: 'ultraLight', frozen: true },
+      }),
+    );
+    expect(attention()).toBe('bounce');
 
     rerender(React.createElement(LiquidGlassDock, {
       ...newNotification,

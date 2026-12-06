@@ -244,6 +244,10 @@ function getStem(value?: string): string {
   return last.replace(/\.(exe|lnk|appref-ms|bat|cmd)$/i, '');
 }
 
+function normalizeNotificationApp(value: string): string {
+  return value.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+}
+
 function getPinnedSignature(pinned: DockPinnedItem): {
   curated: string | null;
   path: string;
@@ -758,6 +762,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
   const [dragState, setDragState] = useState<DragRenderState | null>(null);
   const [layoutWidths, setLayoutWidths] = useState({ viewport: 0, utilities: 0 });
   const [acknowledgedAttention, setAcknowledgedAttention] = useState(() => new Set<number>());
+  const [acknowledgedNotifications, setAcknowledgedNotifications] = useState(() => new Set<number>());
 
   useEffect(() => {
     setAcknowledgedAttention((previous) => {
@@ -769,6 +774,14 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
       return pending.size === previous.size ? previous : pending;
     });
   }, [dockApps.running]);
+
+  useEffect(() => {
+    setAcknowledgedNotifications((previous) => {
+      if (previous.size === 0) return previous;
+      const remaining = dockApps.notifications?.filter(({ id }) => previous.has(id)) ?? [];
+      return remaining.length === previous.size ? previous : new Set(remaining.map(({ id }) => id));
+    });
+  }, [dockApps.notifications]);
 
   const effectiveSystemStatus = systemStatus ?? FALLBACK_SYSTEM_STATUS;
   const volumeLevel = Math.min(1, Math.max(0, audio?.volume ?? 0.68));
@@ -854,6 +867,34 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
     () => [...pinnedEntries, ...extraRunningEntries],
     [pinnedEntries, extraRunningEntries],
   );
+
+  const notificationsByEntry = useMemo(() => {
+    const pending = new Map<string, number[]>();
+    if (!dockApps.notifications?.length) return pending;
+
+    const entryByName = new Map<string, string>();
+    for (const entry of allAppEntries) {
+      for (const value of [entry.name, getStem(entry.processName), getStem(entry.targetPath)]) {
+        const name = normalizeNotificationApp(value);
+        if (name && !GENERIC_EXE_STEMS.has(name) && !entryByName.has(name)) {
+          entryByName.set(name, entry.id);
+        }
+      }
+    }
+    for (const { id, appId, appName } of dockApps.notifications) {
+      if (acknowledgedNotifications.has(id)) continue;
+      // Unpackaged apps commonly end their AUMID in the executable's name.
+      const appIdTail = appId.split(/[.!\\/]/).pop() ?? '';
+      const entry =
+        entryByName.get(normalizeNotificationApp(appIdTail)) ??
+        entryByName.get(normalizeNotificationApp(appName));
+      if (!entry) continue;
+      const ids = pending.get(entry) ?? [];
+      ids.push(id);
+      pending.set(entry, ids);
+    }
+    return pending;
+  }, [acknowledgedNotifications, allAppEntries, dockApps.notifications]);
 
   useEffect(() => {
     lastCycledHwndRef.current = null;
@@ -1680,6 +1721,10 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
       setTrayOverflowOpen(false);
       setTooltip(null);
 
+      const notificationIds = notificationsByEntry.get(entry.id);
+      if (notificationIds) {
+        setAcknowledgedNotifications((previous) => new Set([...previous, ...notificationIds]));
+      }
       const pending = entry.runningWindows.filter(
         (win): win is DockRunningWindow & { attentionToken: number } =>
           win.attentionToken !== undefined && !acknowledgedAttention.has(win.attentionToken),
@@ -1739,6 +1784,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
       clearSwitcherOpenTimer,
       closeWindowSwitcherImmediate,
       computeAnchorX,
+      notificationsByEntry,
       onDockAction,
       windowSwitcher?.entryId,
     ],
@@ -1851,8 +1897,7 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
 
   const isTucked = visibilityState === 'tucked';
   const attentionBounceEnabled =
-    config.dock.attentionBounce !== false && visibilityState === 'visible' &&
-    !runtime.frozen && !isEcoActive && !dragState;
+    config.dock.attentionBounce !== false && visibilityState === 'visible' && !dragState;
   const switcherHalfWidth = activeSwitcherEntry?.runningWindows.length === 1 ? 132 : 247;
   const popoverSurfaceClass = isLight
     ? 'bg-white/84 text-slate-900 border-white/80 shadow-[0_10px_28px_-6px_rgba(15,23,42,0.22)]'
@@ -1865,9 +1910,12 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
       !isDragSessionActive &&
       (hoveredItemId === entry.id || windowSwitcher?.entryId === entry.id);
     const winCount = entry.runningWindows.length;
-    const needsAttention = entry.runningWindows.some(
-      ({ attentionToken }) => attentionToken !== undefined && !acknowledgedAttention.has(attentionToken),
-    );
+    const needsAttention =
+      notificationsByEntry.has(entry.id) ||
+      entry.runningWindows.some(
+        ({ attentionToken }) =>
+          attentionToken !== undefined && !acknowledgedAttention.has(attentionToken),
+      );
     const rawSubtitle = entry.primaryWindow?.title?.trim();
     const subtitle =
       rawSubtitle && rawSubtitle.toLowerCase() !== entry.name.trim().toLowerCase()

@@ -32,14 +32,17 @@ import {
 } from '../lib/contrast';
 import { resolveRuntimeEcoState } from '../lib/eco';
 import {
-  WIDGET_DIMENSIONS,
   WIDGET_IDS,
   clampPosition,
   getDefaultLayout,
   getDisplayUiScale,
   getIslandUiScale,
   getScaledWidgetDimensions,
-  snapToGrid,
+  getWidgetRect,
+  resizeWidgetRect,
+  type Point,
+  type ResizeCorner,
+  type WidgetRect,
 } from '../lib/layout-utils';
 import {
   resetPomodoro,
@@ -83,25 +86,40 @@ export {
 
 type AudioMeta = Pick<AudioSpectrumState, 'volume' | 'muted' | 'mode'>;
 
+const RESIZE_CORNERS: ReadonlyArray<{ corner: ResizeCorner; label: string }> = [
+  { corner: 'top-left', label: 'trên trái' },
+  { corner: 'top-right', label: 'trên phải' },
+  { corner: 'bottom-left', label: 'dưới trái' },
+  { corner: 'bottom-right', label: 'dưới phải' },
+];
+
+interface WidgetGesture {
+  id: WidgetId;
+  displayArea: string;
+  pointerId: number;
+  target: HTMLDivElement;
+  origin: WidgetRect;
+  start: Point;
+  corner: ResizeCorner | null;
+}
+
 interface DesktopWidgetContainerProps {
   id: WidgetId;
-  pos: WidgetPosition;
-  scaledWidth: number;
-  scaledHeight: number;
-  baseWidth: number;
-  baseHeight: number;
-  uiScale: number;
+  pos: WidgetRect;
+  contentScale: number;
   sliceX: number;
   sliceY: number;
+  zIndex: number;
+  editingMode: ResizeCorner | 'move' | undefined;
   widgetTheme: ResolvedTheme;
-  isDragging: boolean;
   layoutLocked: boolean;
   frozen: boolean;
   ecoMode: PerformanceMode;
   wallpaperUrl: string | null;
   blurredUrlBase: string | null;
   wallpaperStyle: WallpaperInfo['style'];
-  scaledMonitorSize: { width: number; height: number };
+  monitorBoundsWidth: number;
+  monitorBoundsHeight: number;
   rawMonitorSize: { width: number; height: number };
   glassBlur: number;
   glassRefraction: number;
@@ -120,13 +138,11 @@ interface DesktopWidgetContainerProps {
   pomodoro?: PomodoroState;
   durations?: PomodoroDurations;
   todos?: TodoItem[];
-  onRegisterNode: (id: WidgetId, el: HTMLDivElement | null) => void;
   onWidgetEnter: (id: WidgetId) => void;
   onWidgetLeave: (id: WidgetId) => void;
-  onDragBegin: (id: WidgetId, e: React.PointerEvent<HTMLDivElement>) => void;
-  onDragMove: (id: WidgetId, e: React.PointerEvent<HTMLDivElement>) => void;
-  onDragEnd: (id: WidgetId, e: React.PointerEvent<HTMLDivElement>) => void;
-  onDragCancel: (id: WidgetId, e: React.PointerEvent<HTMLDivElement>) => void;
+  onGestureBegin: (id: WidgetId, e: React.PointerEvent<HTMLDivElement>) => void;
+  onLostCapture: (e: React.PointerEvent<HTMLDivElement>) => void;
+  onKeyboardResize: (id: WidgetId, corner: ResizeCorner, e: React.KeyboardEvent) => void;
   onUpdateHeroClock: (patch: Partial<HeroClockConfig>) => void;
   onInputFocusChange: (focused: boolean) => void;
   onMediaAction: (action: 'playPause' | 'next' | 'prev' | 'seek', positionSec?: number) => void;
@@ -141,22 +157,20 @@ interface DesktopWidgetContainerProps {
 const DesktopWidgetContainer = React.memo(function DesktopWidgetContainer({
   id,
   pos,
-  scaledWidth,
-  scaledHeight,
-  baseWidth,
-  baseHeight,
-  uiScale,
+  contentScale,
   sliceX,
   sliceY,
+  zIndex,
+  editingMode,
   widgetTheme,
-  isDragging,
   layoutLocked,
   frozen,
   ecoMode,
   wallpaperUrl,
   blurredUrlBase,
   wallpaperStyle,
-  scaledMonitorSize,
+  monitorBoundsWidth,
+  monitorBoundsHeight,
   rawMonitorSize,
   glassBlur,
   glassRefraction,
@@ -174,13 +188,11 @@ const DesktopWidgetContainer = React.memo(function DesktopWidgetContainer({
   pomodoro,
   durations,
   todos,
-  onRegisterNode,
   onWidgetEnter,
   onWidgetLeave,
-  onDragBegin,
-  onDragMove,
-  onDragEnd,
-  onDragCancel,
+  onGestureBegin,
+  onLostCapture,
+  onKeyboardResize,
   onUpdateHeroClock,
   onInputFocusChange,
   onMediaAction,
@@ -192,55 +204,59 @@ const DesktopWidgetContainer = React.memo(function DesktopWidgetContainer({
   onUpdateTodos,
 }: DesktopWidgetContainerProps) {
   const slicePosition = useMemo(
-    () => ({ x: sliceX / uiScale, y: sliceY / uiScale }),
-    [sliceX, sliceY, uiScale],
+    () => ({ x: sliceX / contentScale, y: sliceY / contentScale }),
+    [sliceX, sliceY, contentScale],
+  );
+
+  const contentMonitorSize = useMemo(
+    () => ({
+      width: monitorBoundsWidth / contentScale,
+      height: monitorBoundsHeight / contentScale,
+    }),
+    [monitorBoundsWidth, monitorBoundsHeight, contentScale],
   );
 
   const effectiveRefraction =
-    isDragging || frozen || ecoMode === 'ultraLight' ? 0 : glassRefraction;
+    editingMode !== undefined || frozen || ecoMode === 'ultraLight' ? 0 : glassRefraction;
   const isLight = widgetTheme === 'light';
 
   return (
     <div
-      ref={(el) => onRegisterNode(id, el)}
+      className="desktop-widget"
+      data-widget-id={id}
+      data-layout-unlocked={!layoutLocked}
+      data-editing={editingMode}
+      onPointerEnter={() => onWidgetEnter(id)}
+      onPointerLeave={() => onWidgetLeave(id)}
+      onPointerDown={(e) => onGestureBegin(id, e)}
+      onLostPointerCapture={onLostCapture}
       style={{
         position: 'absolute',
         left: pos.x,
         top: pos.y,
-        width: scaledWidth,
-        height: scaledHeight,
-        zIndex: isDragging ? 30 : 10,
-        cursor: layoutLocked ? 'default' : isDragging ? 'grabbing' : 'grab',
-        willChange: isDragging ? 'transform' : undefined,
+        width: pos.width,
+        height: pos.height,
+        zIndex,
+        willChange: editingMode !== undefined ? 'left, top, width, height' : undefined,
       }}
     >
       <div
         style={{
-          width: baseWidth,
-          height: baseHeight,
-          transform: uiScale === 1 ? undefined : `scale(${uiScale})`,
+          width: pos.width / contentScale,
+          height: pos.height / contentScale,
+          transform: contentScale === 1 ? undefined : `scale(${contentScale})`,
           transformOrigin: 'top left',
         }}
       >
         {id === 'heroClock' && heroClock ? (
-          <div
-            className="w-full h-full"
-            onPointerEnter={() => onWidgetEnter(id)}
-            onPointerLeave={() => onWidgetLeave(id)}
-            onPointerDown={(e) => onDragBegin(id, e)}
-            onPointerMove={(e) => onDragMove(id, e)}
-            onPointerUp={(e) => onDragEnd(id, e)}
-            onPointerCancel={(e) => onDragCancel(id, e)}
-          >
-            <HeroClockWidget
-              heroClock={heroClock}
-              theme={widgetTheme}
-              locked={layoutLocked}
-              frozen={frozen}
-              onUpdateHeroClock={onUpdateHeroClock}
-              onInputFocusChange={onInputFocusChange}
-            />
-          </div>
+          <HeroClockWidget
+            heroClock={heroClock}
+            theme={widgetTheme}
+            locked={layoutLocked}
+            frozen={frozen}
+            onUpdateHeroClock={onUpdateHeroClock}
+            onInputFocusChange={onInputFocusChange}
+          />
         ) : (
           <div
             data-theme={widgetTheme}
@@ -248,12 +264,6 @@ const DesktopWidgetContainer = React.memo(function DesktopWidgetContainer({
             className={`relative w-full h-full rounded-[26px] ${
               isLight ? 'liquid-theme-light' : 'liquid-theme-dark'
             }`}
-            onPointerEnter={() => onWidgetEnter(id)}
-            onPointerLeave={() => onWidgetLeave(id)}
-            onPointerDown={(e) => onDragBegin(id, e)}
-            onPointerMove={(e) => onDragMove(id, e)}
-            onPointerUp={(e) => onDragEnd(id, e)}
-            onPointerCancel={(e) => onDragCancel(id, e)}
           >
             {/* Absolute optical glass backdrop sibling (memoized independently from 1Hz widget content) */}
             <LiquidGlassSurface
@@ -262,7 +272,7 @@ const DesktopWidgetContainer = React.memo(function DesktopWidgetContainer({
               blurredUrlBase={blurredUrlBase}
               wallpaperStyle={wallpaperStyle}
               position={slicePosition}
-              monitorSize={scaledMonitorSize}
+              monitorSize={contentMonitorSize}
               cacheMonitorSize={rawMonitorSize}
               blur={glassBlur}
               refraction={effectiveRefraction}
@@ -339,6 +349,17 @@ const DesktopWidgetContainer = React.memo(function DesktopWidgetContainer({
           </div>
         )}
       </div>
+      {!layoutLocked &&
+        RESIZE_CORNERS.map(({ corner, label }) => (
+          <button
+            key={corner}
+            type="button"
+            className="desktop-widget-resize"
+            data-resize-corner={corner}
+            aria-label={`Đổi kích thước widget từ góc ${label}`}
+            onKeyDown={(e) => onKeyboardResize(id, corner, e)}
+          />
+        ))}
     </div>
   );
 });
@@ -436,31 +457,15 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
   const [wallpaperSampleCanvas, setWallpaperSampleCanvas] = useState<HTMLCanvasElement | null>(null);
   const [globalLuminance, setGlobalLuminance] = useState<number>(0.68);
 
-  // GPU-accelerated drag state (only flips on drag start & end/cancel)
-  const [draggingId, setDraggingId] = useState<WidgetId | null>(null);
-  const widgetNodeMapRef = useRef<Map<WidgetId, HTMLDivElement>>(new Map());
-  const dragSessionRef = useRef<{
+  // Widget move & 4-corner resize gesture state
+  const [widgetPreview, setWidgetPreview] = useState<{
     id: WidgetId;
-    pointerId: number;
-    startX: number;
-    startY: number;
-    origX: number;
-    origY: number;
-    currentX: number;
-    currentY: number;
-    dx: number;
-    dy: number;
-    rafId: number;
-    targetEl: HTMLDivElement | null;
+    rect: WidgetRect;
+    corner: ResizeCorner | null;
   } | null>(null);
-
-  const registerWidgetNode = useCallback((id: WidgetId, el: HTMLDivElement | null) => {
-    if (el) {
-      widgetNodeMapRef.current.set(id, el);
-    } else {
-      widgetNodeMapRef.current.delete(id);
-    }
-  }, []);
+  const widgetGestureRef = useRef<WidgetGesture | null>(null);
+  const [widgetStack, setWidgetStack] = useState(WIDGET_IDS);
+  const browserEditedWidgets = useRef(new Set<WidgetId>());
 
   // Click-through tracking
   const hoveredSetRef = useRef<Set<WidgetId>>(new Set());
@@ -474,13 +479,24 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
     const interactive =
       hoveredSetRef.current.size > 0 ||
       inputFocusedRef.current ||
-      dragSessionRef.current !== null;
+      widgetGestureRef.current !== null;
     const ignore = !interactive;
     if (lastIgnoreRef.current !== ignore) {
       lastIgnoreRef.current = ignore;
       window.liquidAPI.setIgnoreMouse('desktop', ignore);
     }
   }, []);
+
+  const cancelWidgetGesture = useCallback(() => {
+    const session = widgetGestureRef.current;
+    if (!session) return;
+    widgetGestureRef.current = null;
+    setWidgetPreview(null);
+    if (session.target.hasPointerCapture?.(session.pointerId)) {
+      session.target.releasePointerCapture(session.pointerId);
+    }
+    syncIgnoreMouse();
+  }, [syncIgnoreMouse]);
 
   // Refs for Pomodoro 1s interval
   const pomodoroRef = useRef(pomodoro);
@@ -602,8 +618,8 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
   useEffect(() => {
     if (isElectron) return;
     const onResize = () => {
-      const w = Math.max(960, window.innerWidth);
-      const h = Math.max(640, window.innerHeight);
+      const w = Math.max(1, window.innerWidth);
+      const h = Math.max(1, window.innerHeight);
       setActiveDisplay((prev) => ({
         ...prev,
         bounds: { x: 0, y: 0, width: w, height: h },
@@ -618,7 +634,7 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
         const merged = {} as Record<WidgetId, WidgetPosition>;
         for (const id of WIDGET_IDS) {
           merged[id] = {
-            ...fresh[id],
+            ...(browserEditedWidgets.current.has(id) ? existing?.[id] ?? fresh[id] : fresh[id]),
             visible: existing?.[id]?.visible ?? fresh[id].visible,
           };
         }
@@ -756,6 +772,7 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
   const displayKey = String(activeDisplay.id);
   const workArea = activeDisplay.workArea;
   const monitorBounds = activeDisplay.bounds;
+  const displayArea = `${displayKey}:${workArea.x}:${workArea.y}:${workArea.width}:${workArea.height}`;
 
   const uiScale = useMemo(
     () => getDisplayUiScale(workArea.width, workArea.height),
@@ -765,14 +782,6 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
   const rawMonitorSize = useMemo(
     () => ({ width: monitorBounds.width, height: monitorBounds.height }),
     [monitorBounds.width, monitorBounds.height],
-  );
-
-  const scaledMonitorSize = useMemo(
-    () => ({
-      width: monitorBounds.width / uiScale,
-      height: monitorBounds.height / uiScale,
-    }),
-    [monitorBounds.width, monitorBounds.height, uiScale],
   );
 
   const islandScale = useMemo(
@@ -794,6 +803,34 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
     }
     return merged;
   }, [config.layoutsByDisplay, displayKey, fallbackLayout]);
+
+  const layoutRects = useMemo(() => {
+    const rects = {} as Record<WidgetId, WidgetRect>;
+    for (const id of WIDGET_IDS) {
+      rects[id] = getWidgetRect(id, baseLayout[id], uiScale, workArea);
+    }
+    return rects;
+  }, [baseLayout, uiScale, workArea]);
+
+  useEffect(() => {
+    const session = widgetGestureRef.current;
+    if (session && (config.layoutLocked || session.displayArea !== displayArea)) {
+      cancelWidgetGesture();
+    }
+  }, [cancelWidgetGesture, displayArea, config.layoutLocked]);
+
+  useEffect(() => {
+    for (const id of hoveredSetRef.current) {
+      if (!runtime.studioEnabled || !baseLayout[id].visible) {
+        hoveredSetRef.current.delete(id);
+      }
+    }
+    const session = widgetGestureRef.current;
+    if (session && (!runtime.studioEnabled || !baseLayout[session.id].visible)) {
+      cancelWidgetGesture();
+    }
+    syncIgnoreMouse();
+  }, [baseLayout, cancelWidgetGesture, runtime.studioEnabled, syncIgnoreMouse]);
 
   const globalTheme = useMemo<ResolvedTheme>(
     () => resolveAutoTheme(globalLuminance, config.themeMode, 0.38),
@@ -818,16 +855,12 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
     const imgH = wallpaperSampleCanvas.height;
     const wpStyle = wallpaper?.style ?? 'fill';
     for (const id of WIDGET_IDS) {
-      const saved = baseLayout[id];
-      if (!saved) continue;
-      const scaledDim = getScaledWidgetDimensions(id, uiScale);
-      const clamped = clampPosition(saved, scaledDim, workArea, 16);
+      const rect = layoutRects[id];
       const mapped = mapScreenRectToWallpaperImage(
         {
-          x: clamped.x + (workArea.x - monitorBounds.x),
-          y: clamped.y + (workArea.y - monitorBounds.y),
-          width: scaledDim.width,
-          height: scaledDim.height,
+          ...rect,
+          x: rect.x + (workArea.x - monitorBounds.x),
+          y: rect.y + (workArea.y - monitorBounds.y),
         },
         monitorBounds,
         imgW,
@@ -847,27 +880,13 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
     wallpaperSampleCanvas,
     wallpaper?.style,
     globalLuminance,
-    baseLayout,
+    layoutRects,
     workArea,
     monitorBounds,
-    uiScale,
   ]);
 
-  const clampedPositions = useMemo(() => {
-    const out = {} as Record<WidgetId, WidgetPosition>;
-    for (const id of WIDGET_IDS) {
-      const saved = baseLayout[id] ?? fallbackLayout[id];
-      out[id] = clampPosition(saved, getScaledWidgetDimensions(id, uiScale), workArea, 16);
-    }
-    return out;
-  }, [baseLayout, fallbackLayout, workArea, uiScale]);
-
-  const getWidgetPosition = useCallback(
-    (id: WidgetId): WidgetPosition => clampedPositions[id],
-    [clampedPositions],
-  );
-
   // Report interactive hit-test rectangles to Rust WebView2 coordinator
+  const gestureActive = widgetPreview !== null;
   useEffect(() => {
     if (previewMode || typeof window === 'undefined' || !window.liquidAPI?.reportInteractiveRects) {
       return;
@@ -880,7 +899,7 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
       let rects: InteractiveRect[];
       if (!runtime.studioEnabled) {
         rects = [];
-      } else if (draggingId !== null || dragSessionRef.current !== null || inputFocused) {
+      } else if (gestureActive || inputFocused) {
         const vw = Math.max(1, Math.round(window.innerWidth || workArea.width || 1920));
         const vh = Math.max(1, Math.round(window.innerHeight || workArea.height || 1080));
         rects = [{ x: 0, y: 0, width: vw, height: vh }];
@@ -888,13 +907,12 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
         const pad = 6;
         rects = [];
         for (const id of WIDGET_IDS) {
-          const pos = clampedPositions[id];
-          if (!pos.visible) continue;
-          const scaledDim = getScaledWidgetDimensions(id, uiScale);
+          if (!baseLayout[id].visible) continue;
+          const pos = layoutRects[id];
           const x = Math.max(0, Math.round(pos.x - pad));
           const y = Math.max(0, Math.round(pos.y - pad));
-          const right = Math.round(pos.x + scaledDim.width + pad);
-          const bottom = Math.round(pos.y + scaledDim.height + pad);
+          const right = Math.round(pos.x + pos.width + pad);
+          const bottom = Math.round(pos.y + pos.height + pad);
           rects.push({
             x,
             y,
@@ -919,10 +937,10 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
   }, [
     previewMode,
     runtime.studioEnabled,
-    draggingId,
+    gestureActive,
     inputFocused,
-    clampedPositions,
-    uiScale,
+    baseLayout,
+    layoutRects,
     workArea.width,
     workArea.height,
     monitorBounds.width,
@@ -1080,10 +1098,13 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
 
   const handleResetLayout = useCallback(
     (preset: LayoutPreset) => {
+      cancelWidgetGesture();
+      setWidgetStack(WIDGET_IDS);
       if (window.liquidAPI) {
         void window.liquidAPI.resetLayout(preset);
         return;
       }
+      browserEditedWidgets.current.clear();
       const nextLayout = getDefaultLayout(workArea.width, workArea.height, preset);
       setConfig((prev) => ({
         ...prev,
@@ -1093,7 +1114,7 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
         },
       }));
     },
-    [workArea.width, workArea.height, displayKey],
+    [cancelWidgetGesture, workArea.width, workArea.height, displayKey],
   );
 
   const handleApplyScene = useCallback(
@@ -1346,7 +1367,7 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
 
   const handleToggleWidget = useCallback(
     (id: WidgetId) => {
-      const currentPos = getWidgetPosition(id);
+      const currentPos = baseLayout[id];
       const nextPos: WidgetPosition = { ...currentPos, visible: !currentPos.visible };
       if (window.liquidAPI) {
         void window.liquidAPI.updateWidgetPosition(displayKey, id, {
@@ -1365,7 +1386,7 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
         },
       }));
     },
-    [getWidgetPosition, displayKey, baseLayout],
+    [displayKey, baseLayout],
   );
 
   const handleWidgetEnter = useCallback(
@@ -1384,153 +1405,189 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
     [syncIgnoreMouse],
   );
 
-  const cancelActiveDrag = useCallback(() => {
-    const session = dragSessionRef.current;
-    if (!session) return;
-    if (session.rafId) {
-      window.cancelAnimationFrame(session.rafId);
-    }
-    const node = widgetNodeMapRef.current.get(session.id);
-    if (node) {
-      node.style.removeProperty('transform');
-    }
-    if (session.targetEl && session.targetEl.hasPointerCapture?.(session.pointerId)) {
-      session.targetEl.releasePointerCapture(session.pointerId);
-    }
-    dragSessionRef.current = null;
-    setDraggingId(null);
-    syncIgnoreMouse();
-  }, [syncIgnoreMouse]);
-
-  useEffect(() => {
-    if (!draggingId) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        cancelActiveDrag();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [draggingId, cancelActiveDrag]);
-
-  // GPU-accelerated pointer-capture drag handlers (rAF + translate3d, zero 240Hz React re-renders)
-  const beginDrag = useCallback(
-    (id: WidgetId, e: React.PointerEvent<HTMLDivElement>) => {
-      if (configRef.current.layoutLocked || e.button !== 0) return;
-      const target = e.target as HTMLElement | null;
+  const saveWidgetRect = useCallback(
+    (id: WidgetId, origin: WidgetRect, rect: WidgetRect) => {
+      const patch: Partial<WidgetPosition> = { x: rect.x, y: rect.y };
+      if (rect.width !== origin.width) patch.width = rect.width;
+      if (rect.height !== origin.height) patch.height = rect.height;
       if (
-        target?.closest(
+        rect.x === origin.x &&
+        rect.y === origin.y &&
+        patch.width === undefined &&
+        patch.height === undefined
+      ) {
+        return;
+      }
+
+      const api = window.liquidAPI;
+      if (!api) browserEditedWidgets.current.add(id);
+      const previous = baseLayout[id];
+      const optimistic = { ...previous, ...patch };
+      setConfig((prev) => ({
+        ...prev,
+        layoutsByDisplay: {
+          ...prev.layoutsByDisplay,
+          [displayKey]: { ...(prev.layoutsByDisplay[displayKey] ?? baseLayout), [id]: optimistic },
+        },
+      }));
+
+      void api?.updateWidgetPosition(displayKey, id, patch).catch((error) => {
+        console.error('Could not save widget layout', error);
+        setConfig((prev) => {
+          const layout = prev.layoutsByDisplay[displayKey];
+          if (layout?.[id] !== optimistic) return prev;
+          return {
+            ...prev,
+            layoutsByDisplay: {
+              ...prev.layoutsByDisplay,
+              [displayKey]: { ...layout, [id]: previous },
+            },
+          };
+        });
+      });
+    },
+    [baseLayout, displayKey],
+  );
+
+  const bringWidgetForward = useCallback((id: WidgetId) => {
+    setWidgetStack((prev) =>
+      prev.at(-1) === id ? prev : [...prev.filter((item) => item !== id), id],
+    );
+  }, []);
+
+  const resizeWidget = useCallback(
+    (id: WidgetId, origin: WidgetRect, corner: ResizeCorner, delta: Point) => {
+      const defaults = getScaledWidgetDimensions(id, uiScale);
+      const minimum = {
+        width: Math.round(defaults.width * 0.75),
+        height: Math.round(defaults.height * 0.75),
+      };
+      return resizeWidgetRect(origin, corner, delta, minimum, workArea);
+    },
+    [uiScale, workArea],
+  );
+
+  const beginWidgetGesture = useCallback(
+    (id: WidgetId, e: React.PointerEvent<HTMLDivElement>) => {
+      if (config.layoutLocked || e.button !== 0 || widgetGestureRef.current) return;
+      const target = e.target as Element;
+      const handle = target.closest<HTMLButtonElement>('[data-resize-corner]');
+      const corner = (handle?.dataset.resizeCorner as ResizeCorner | undefined) ?? null;
+      if (
+        !corner &&
+        target.closest(
           'button, input, textarea, select, a, label, [role="slider"], [data-no-drag="true"]',
         )
       ) {
         return;
       }
 
-      const pos = getWidgetPosition(id);
+      e.preventDefault();
       e.currentTarget.setPointerCapture(e.pointerId);
-      dragSessionRef.current = {
+      const origin = layoutRects[id];
+      widgetGestureRef.current = {
         id,
+        displayArea,
         pointerId: e.pointerId,
-        startX: e.clientX,
-        startY: e.clientY,
-        origX: pos.x,
-        origY: pos.y,
-        currentX: pos.x,
-        currentY: pos.y,
-        dx: 0,
-        dy: 0,
-        rafId: 0,
-        targetEl: e.currentTarget,
+        target: e.currentTarget,
+        origin,
+        start: { x: e.clientX, y: e.clientY },
+        corner,
       };
-      setDraggingId(id);
+      bringWidgetForward(id);
+      setWidgetPreview({ id, rect: origin, corner });
       syncIgnoreMouse();
     },
-    [getWidgetPosition, syncIgnoreMouse],
+    [bringWidgetForward, config.layoutLocked, displayArea, layoutRects, syncIgnoreMouse],
   );
 
-  const moveDrag = useCallback(
-    (id: WidgetId, e: React.PointerEvent<HTMLDivElement>) => {
-      const session = dragSessionRef.current;
-      if (!session || session.id !== id) return;
-      const raw = {
-        x: session.origX + (e.clientX - session.startX),
-        y: session.origY + (e.clientY - session.startY),
-      };
-      const clamped = clampPosition(raw, getScaledWidgetDimensions(id, uiScale), workArea, 16);
-      session.currentX = clamped.x;
-      session.currentY = clamped.y;
-      session.dx = clamped.x - session.origX;
-      session.dy = clamped.y - session.origY;
-
-      if (!session.rafId) {
-        session.rafId = window.requestAnimationFrame(() => {
-          const active = dragSessionRef.current;
-          if (!active || active.id !== id) return;
-          active.rafId = 0;
-          const node = widgetNodeMapRef.current.get(id);
-          if (node) {
-            node.style.transform = `translate3d(${active.dx}px, ${active.dy}px, 0)`;
-          }
-        });
+  const handleLostCapture = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const session = widgetGestureRef.current;
+      if (session?.target === e.currentTarget && session.pointerId === e.pointerId) {
+        cancelWidgetGesture();
       }
     },
-    [workArea, uiScale],
+    [cancelWidgetGesture],
   );
 
-  const endDrag = useCallback(
-    (id: WidgetId, e: React.PointerEvent<HTMLDivElement>) => {
-      const session = dragSessionRef.current;
-      if (!session || session.id !== id) return;
-      if (session.rafId) {
-        window.cancelAnimationFrame(session.rafId);
-      }
-      const node = widgetNodeMapRef.current.get(id);
-      if (node) {
-        node.style.removeProperty('transform');
-      }
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      }
-      const snapped = clampPosition(
-        snapToGrid({ x: session.currentX, y: session.currentY }, 16),
-        getScaledWidgetDimensions(id, uiScale),
+  const getGestureRect = useCallback(
+    (session: WidgetGesture, e: PointerEvent): WidgetRect => {
+      const { id, origin, start, corner } = session;
+      const delta = { x: e.clientX - start.x, y: e.clientY - start.y };
+      if (corner) return resizeWidget(id, origin, corner, delta);
+      return clampPosition(
+        { ...origin, x: origin.x + delta.x, y: origin.y + delta.y },
+        origin,
         workArea,
-        16,
       );
-      dragSessionRef.current = null;
-      setDraggingId(null);
-      syncIgnoreMouse();
-
-      setConfig((prev) => ({
-        ...prev,
-        layoutsByDisplay: {
-          ...prev.layoutsByDisplay,
-          [displayKey]: {
-            ...baseLayout,
-            [id]: { ...baseLayout[id], x: snapped.x, y: snapped.y },
-          },
-        },
-      }));
-      if (window.liquidAPI) {
-        void window.liquidAPI.updateWidgetPosition(displayKey, id, {
-          x: snapped.x,
-          y: snapped.y,
-        });
-      }
     },
-    [workArea, displayKey, baseLayout, syncIgnoreMouse, uiScale],
+    [resizeWidget, workArea],
   );
 
-  const cancelDrag = useCallback(
-    (id: WidgetId, e: React.PointerEvent<HTMLDivElement>) => {
-      const session = dragSessionRef.current;
-      if (!session || session.id !== id) return;
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
+  useEffect(() => {
+    const move = (e: PointerEvent) => {
+      const session = widgetGestureRef.current;
+      if (!session || session.pointerId !== e.pointerId) return;
+      const nextRect = getGestureRect(session, e);
+      setWidgetPreview((prev) =>
+        prev &&
+        prev.id === session.id &&
+        prev.corner === session.corner &&
+        prev.rect.x === nextRect.x &&
+        prev.rect.y === nextRect.y &&
+        prev.rect.width === nextRect.width &&
+        prev.rect.height === nextRect.height
+          ? prev
+          : { id: session.id, rect: nextRect, corner: session.corner },
+      );
+    };
+    const finish = (e: PointerEvent) => {
+      const session = widgetGestureRef.current;
+      if (!session || session.pointerId !== e.pointerId) return;
+      cancelWidgetGesture();
+      if (e.type === 'pointerup' && !config.layoutLocked && session.displayArea === displayArea) {
+        saveWidgetRect(session.id, session.origin, getGestureRect(session, e));
       }
-      cancelActiveDrag();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && widgetGestureRef.current) {
+        cancelWidgetGesture();
+      }
+    };
+
+    // A move can leave the widget bounds before pointer capture takes effect.
+    window.addEventListener('pointermove', move, true);
+    window.addEventListener('pointerup', finish, true);
+    window.addEventListener('pointercancel', finish, true);
+    window.addEventListener('blur', cancelWidgetGesture);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointermove', move, true);
+      window.removeEventListener('pointerup', finish, true);
+      window.removeEventListener('pointercancel', finish, true);
+      window.removeEventListener('blur', cancelWidgetGesture);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [cancelWidgetGesture, config.layoutLocked, displayArea, getGestureRect, saveWidgetRect]);
+
+  const resizeWithKeyboard = useCallback(
+    (id: WidgetId, corner: ResizeCorner, e: React.KeyboardEvent) => {
+      const step = e.shiftKey ? 16 : 4;
+      const deltas: Record<string, Point | undefined> = {
+        ArrowLeft: { x: -step, y: 0 },
+        ArrowRight: { x: step, y: 0 },
+        ArrowUp: { x: 0, y: -step },
+        ArrowDown: { x: 0, y: step },
+      };
+      const delta = deltas[e.key];
+      if (!delta || widgetGestureRef.current) return;
+      e.preventDefault();
+      const origin = layoutRects[id];
+      bringWidgetForward(id);
+      saveWidgetRect(id, origin, resizeWidget(id, origin, corner, delta));
     },
-    [cancelActiveDrag],
+    [bringWidgetForward, layoutRects, resizeWidget, saveWidgetRect],
   );
 
   const showBackdrop = previewMode || !isElectron;
@@ -1584,10 +1641,12 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
 
           {/* Render all 5 visible Desktop widgets */}
           {WIDGET_IDS.map((id) => {
-            const pos = clampedPositions[id];
-            if (!pos.visible) return null;
-            const dim = WIDGET_DIMENSIONS[id];
-            const scaledDim = getScaledWidgetDimensions(id, uiScale);
+            if (!baseLayout[id].visible) return null;
+            const isEditing = widgetPreview?.id === id;
+            const pos = isEditing ? widgetPreview.rect : layoutRects[id];
+            const defaultSize = getScaledWidgetDimensions(id, uiScale);
+            const contentScale =
+              uiScale * Math.min(1, pos.width / defaultSize.width, pos.height / defaultSize.height);
             const sliceX = pos.x + (workArea.x - monitorBounds.x);
             const sliceY = pos.y + (workArea.y - monitorBounds.y);
 
@@ -1596,22 +1655,20 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
                 key={id}
                 id={id}
                 pos={pos}
-                scaledWidth={scaledDim.width}
-                scaledHeight={scaledDim.height}
-                baseWidth={dim.width}
-                baseHeight={dim.height}
-                uiScale={uiScale}
+                contentScale={contentScale}
                 sliceX={sliceX}
                 sliceY={sliceY}
+                zIndex={10 + widgetStack.indexOf(id)}
+                editingMode={isEditing ? widgetPreview.corner ?? 'move' : undefined}
                 widgetTheme={widgetThemes[id]}
-                isDragging={draggingId === id}
                 layoutLocked={config.layoutLocked}
                 frozen={runtime.frozen}
                 ecoMode={runtime.effectivePerformanceMode}
                 wallpaperUrl={wallpaper?.url ?? null}
                 blurredUrlBase={wallpaper?.blurredUrlBase ?? null}
                 wallpaperStyle={wallpaper?.style ?? 'fill'}
-                scaledMonitorSize={scaledMonitorSize}
+                monitorBoundsWidth={monitorBounds.width}
+                monitorBoundsHeight={monitorBounds.height}
                 rawMonitorSize={rawMonitorSize}
                 glassBlur={config.glassBlur}
                 glassRefraction={config.glassRefraction}
@@ -1629,13 +1686,11 @@ export function DesktopView({ previewMode = false }: DesktopViewProps) {
                 pomodoro={id === 'studyFocus' ? pomodoro : undefined}
                 durations={id === 'studyFocus' ? config.pomodoroDurations : undefined}
                 todos={id === 'studyFocus' ? config.todos : undefined}
-                onRegisterNode={registerWidgetNode}
                 onWidgetEnter={handleWidgetEnter}
                 onWidgetLeave={handleWidgetLeave}
-                onDragBegin={beginDrag}
-                onDragMove={moveDrag}
-                onDragEnd={endDrag}
-                onDragCancel={cancelDrag}
+                onGestureBegin={beginWidgetGesture}
+                onLostCapture={handleLostCapture}
+                onKeyboardResize={resizeWithKeyboard}
                 onUpdateHeroClock={handleUpdateHeroClock}
                 onInputFocusChange={handleInputFocusChange}
                 onMediaAction={handleMediaAction}

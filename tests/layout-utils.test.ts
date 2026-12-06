@@ -6,7 +6,9 @@ import {
   getDisplayUiScale,
   getIslandUiScale,
   getScaledWidgetDimensions,
+  getWidgetRect,
   rescaleLayout,
+  resizeWidgetRect,
   resolveIslandVisibilityState,
   snapToGrid,
 } from '../src/lib/layout-utils';
@@ -222,6 +224,56 @@ describe('layout-utils', () => {
 
     const fallback = rescaleLayout(base, { width: 0, height: 1080 }, { width: 1440, height: 900 });
     expect(fallback).toEqual(getDefaultLayout(1440, 900));
+  });
+
+  it('resizes each axis freely, keeping the opposite corner fixed and respecting the work area', () => {
+    const workArea = { width: 800, height: 600 };
+    const minimum = { width: 260, height: 168 };
+    const origin = { x: 97, y: 79, width: 348, height: 224 };
+
+    expect(resizeWidgetRect(origin, 'top-left', { x: -35, y: 21 }, minimum, workArea)).toEqual({
+      x: 62,
+      y: 100,
+      width: 383,
+      height: 203,
+    });
+    expect(resizeWidgetRect(origin, 'top-right', { x: 700, y: -900 }, minimum, workArea)).toEqual({
+      x: 97,
+      y: 16,
+      width: 687,
+      height: 287,
+    });
+    expect(resizeWidgetRect(origin, 'bottom-left', { x: 700, y: 900 }, minimum, workArea)).toEqual({
+      x: 185,
+      y: 79,
+      width: 260,
+      height: 505,
+    });
+    expect(
+      resizeWidgetRect(origin, 'bottom-right', { x: -700, y: -900 }, minimum, workArea),
+    ).toEqual({
+      x: 97,
+      y: 79,
+      width: 260,
+      height: 168,
+    });
+  });
+
+  it('fits saved dimensions to smaller displays and falls back for invalid or legacy values', () => {
+    const workArea = { width: 800, height: 600 };
+    const saved = { x: 523, y: 430, width: 1000, height: -1, visible: true };
+    expect(getWidgetRect('spotify', saved, 0.75, workArea)).toEqual({
+      x: 16,
+      y: 416,
+      width: 768,
+      height: 168,
+    });
+    expect(getWidgetRect('spotify', { x: 23, y: 43, visible: true }, 0.75, workArea)).toEqual({
+      x: 23,
+      y: 43,
+      width: 261,
+      height: 168,
+    });
   });
 
   it('resolves Dynamic Island visibility cleanly across smart, edge, always, and hidden modes', () => {

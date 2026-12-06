@@ -25,6 +25,64 @@
 }
 
 @layer components {
+  .desktop-widget[data-layout-unlocked="true"] {
+    touch-action: none;
+    cursor: grab;
+  }
+
+  .desktop-widget[data-editing="move"] {
+    cursor: grabbing;
+  }
+
+  .desktop-widget-resize {
+    position: absolute;
+    z-index: 10;
+    width: 22px;
+    height: 22px;
+    touch-action: none;
+    color: #fff;
+    opacity: 0;
+    transition: opacity 120ms ease;
+  }
+
+  .desktop-widget:hover .desktop-widget-resize,
+  .desktop-widget[data-editing] .desktop-widget-resize,
+  .desktop-widget-resize:focus-visible {
+    opacity: 1;
+  }
+
+  .desktop-widget-resize::after {
+    content: '';
+    position: absolute;
+    inset: 6px;
+    border-top: 2px solid currentColor;
+    border-left: 2px solid currentColor;
+    border-top-left-radius: 4px;
+    filter: drop-shadow(0 0 2px #0f172a) drop-shadow(0 0 2px #0f172a);
+  }
+
+  .desktop-widget[data-editing="top-left"],
+  .desktop-widget[data-editing="bottom-right"],
+  .desktop-widget-resize[data-resize-corner="top-left"],
+  .desktop-widget-resize[data-resize-corner="bottom-right"] {
+    cursor: nwse-resize;
+  }
+
+  .desktop-widget[data-editing="top-right"],
+  .desktop-widget[data-editing="bottom-left"],
+  .desktop-widget-resize[data-resize-corner="top-right"],
+  .desktop-widget-resize[data-resize-corner="bottom-left"] {
+    cursor: nesw-resize;
+  }
+
+  .desktop-widget-resize[data-resize-corner="top-left"] { top: -4px; left: -4px; }
+  .desktop-widget-resize[data-resize-corner="top-right"] { top: -4px; right: -4px; }
+  .desktop-widget-resize[data-resize-corner="bottom-left"] { bottom: -4px; left: -4px; }
+  .desktop-widget-resize[data-resize-corner="bottom-right"] { bottom: -4px; right: -4px; }
+  .desktop-widget-resize[data-resize-corner="top-right"]::after { rotate: 90deg; }
+  .desktop-widget-resize[data-resize-corner="bottom-right"]::after { rotate: 180deg; }
+  .desktop-widget-resize[data-resize-corner="bottom-left"]::after { rotate: 270deg; }
+
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
@@ -320,13 +378,13 @@
 
   @media (prefers-reduced-motion: no-preference) {
     .liquid-dock-icon-art[data-attention="bounce"] {
-      animation: liquid-dock-attention 2s infinite;
+      animation: liquid-dock-attention 5s infinite;
     }
   }
 
   @keyframes liquid-dock-attention {
-    0%, 24%, 100% { transform: translateY(0); }
-    10% { transform: translateY(-12px); }
+    0%, 10%, 100% { transform: translateY(0); }
+    4% { transform: translateY(-12px); }
   }
 
   .liquid-dock-utility-button,

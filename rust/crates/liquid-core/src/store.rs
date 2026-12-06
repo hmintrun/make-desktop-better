@@ -337,29 +337,38 @@ pub fn clamp_position(pos: Point, widget_size: Size, work_area: Size, padding: i
     }
 }
 
-fn clamp_widget(
-    id: WidgetId,
-    x: i32,
-    y: i32,
-    work_width: i32,
-    work_height: i32,
-    visible: bool,
-) -> WidgetPosition {
-    let scale = get_display_ui_scale(f64::from(work_width), f64::from(work_height));
-    let dim = get_scaled_widget_dimensions(id, scale);
+const WIDGET_PADDING: i32 = 16;
+
+fn widget_extent_limit(extent: i32) -> i32 {
+    (extent - 2 * WIDGET_PADDING).max(1)
+}
+
+fn clamp_widget(id: WidgetId, widget: WidgetPosition, work_area: Size) -> WidgetPosition {
+    let scale = get_display_ui_scale(f64::from(work_area.width), f64::from(work_area.height));
+    let defaults = get_scaled_widget_dimensions(id, scale);
+    let dim = Size {
+        width: widget
+            .width
+            .unwrap_or(defaults.width)
+            .clamp(1, widget_extent_limit(work_area.width)),
+        height: widget
+            .height
+            .unwrap_or(defaults.height)
+            .clamp(1, widget_extent_limit(work_area.height)),
+    };
     let clamped = clamp_position(
-        Point { x, y },
-        dim,
-        Size {
-            width: work_width,
-            height: work_height,
+        Point {
+            x: widget.x,
+            y: widget.y,
         },
-        16,
+        dim,
+        work_area,
+        WIDGET_PADDING,
     );
     WidgetPosition {
         x: clamped.x,
         y: clamped.y,
-        visible,
+        ..widget
     }
 }
 
@@ -463,43 +472,23 @@ pub fn compute_default_layout(
 
             raw.insert(
                 WidgetId::HeroClock,
-                WidgetPosition {
-                    x: hero_center_x,
-                    y: showcase_hero_top_y,
-                    visible: true,
-                },
+                WidgetPosition::new(hero_center_x, showcase_hero_top_y, true),
             );
             raw.insert(
                 WidgetId::Spotify,
-                WidgetPosition {
-                    x: wing_left_x,
-                    y: wing_top_y,
-                    visible: true,
-                },
+                WidgetPosition::new(wing_left_x, wing_top_y, true),
             );
             raw.insert(
                 WidgetId::Telemetry,
-                WidgetPosition {
-                    x: wing_left_x,
-                    y: wing_row2_y,
-                    visible: true,
-                },
+                WidgetPosition::new(wing_left_x, wing_row2_y, true),
             );
             raw.insert(
                 WidgetId::ClockWeather,
-                WidgetPosition {
-                    x: wing_right_x,
-                    y: wing_top_y,
-                    visible: true,
-                },
+                WidgetPosition::new(wing_right_x, wing_top_y, true),
             );
             raw.insert(
                 WidgetId::StudyFocus,
-                WidgetPosition {
-                    x: wing_right_x,
-                    y: wing_row2_y,
-                    visible: true,
-                },
+                WidgetPosition::new(wing_right_x, wing_row2_y, true),
             );
         }
         LayoutPreset::Corners => {
@@ -516,43 +505,23 @@ pub fn compute_default_layout(
 
             raw.insert(
                 WidgetId::Telemetry,
-                WidgetPosition {
-                    x: left_col_x,
-                    y: corner_top_y,
-                    visible: true,
-                },
+                WidgetPosition::new(left_col_x, corner_top_y, true),
             );
             raw.insert(
                 WidgetId::Spotify,
-                WidgetPosition {
-                    x: left_col_x,
-                    y: spotify_bottom_y,
-                    visible: true,
-                },
+                WidgetPosition::new(left_col_x, spotify_bottom_y, true),
             );
             raw.insert(
                 WidgetId::ClockWeather,
-                WidgetPosition {
-                    x: right_col_x,
-                    y: corner_top_y,
-                    visible: true,
-                },
+                WidgetPosition::new(right_col_x, corner_top_y, true),
             );
             raw.insert(
                 WidgetId::StudyFocus,
-                WidgetPosition {
-                    x: right_col_x,
-                    y: study_bottom_y,
-                    visible: true,
-                },
+                WidgetPosition::new(right_col_x, study_bottom_y, true),
             );
             raw.insert(
                 WidgetId::HeroClock,
-                WidgetPosition {
-                    x: hero_center_x,
-                    y: hero_top_y,
-                    visible: true,
-                },
+                WidgetPosition::new(hero_center_x, hero_top_y, true),
             );
         }
         LayoutPreset::Study => {
@@ -564,43 +533,23 @@ pub fn compute_default_layout(
 
             raw.insert(
                 WidgetId::Spotify,
-                WidgetPosition {
-                    x: mid_right_x,
-                    y: top_y,
-                    visible: true,
-                },
+                WidgetPosition::new(mid_right_x, top_y, true),
             );
             raw.insert(
                 WidgetId::Telemetry,
-                WidgetPosition {
-                    x: mid_right_x,
-                    y: row2_y,
-                    visible: true,
-                },
+                WidgetPosition::new(mid_right_x, row2_y, true),
             );
             raw.insert(
                 WidgetId::ClockWeather,
-                WidgetPosition {
-                    x: right_col_x,
-                    y: top_y,
-                    visible: true,
-                },
+                WidgetPosition::new(right_col_x, top_y, true),
             );
             raw.insert(
                 WidgetId::StudyFocus,
-                WidgetPosition {
-                    x: right_col_x,
-                    y: row2_y,
-                    visible: true,
-                },
+                WidgetPosition::new(right_col_x, row2_y, true),
             );
             raw.insert(
                 WidgetId::HeroClock,
-                WidgetPosition {
-                    x: study_hero_x,
-                    y: hero_top_y,
-                    visible: true,
-                },
+                WidgetPosition::new(study_hero_x, hero_top_y, true),
             );
         }
         LayoutPreset::Bento => {
@@ -617,43 +566,23 @@ pub fn compute_default_layout(
 
             raw.insert(
                 WidgetId::Spotify,
-                WidgetPosition {
-                    x: left_col_x,
-                    y: bento_top_y,
-                    visible: true,
-                },
+                WidgetPosition::new(left_col_x, bento_top_y, true),
             );
             raw.insert(
                 WidgetId::Telemetry,
-                WidgetPosition {
-                    x: left_col_x,
-                    y: bento_row2_y,
-                    visible: true,
-                },
+                WidgetPosition::new(left_col_x, bento_row2_y, true),
             );
             raw.insert(
                 WidgetId::ClockWeather,
-                WidgetPosition {
-                    x: right_col_x,
-                    y: bento_top_y,
-                    visible: true,
-                },
+                WidgetPosition::new(right_col_x, bento_top_y, true),
             );
             raw.insert(
                 WidgetId::StudyFocus,
-                WidgetPosition {
-                    x: right_col_x,
-                    y: bento_row2_y,
-                    visible: true,
-                },
+                WidgetPosition::new(right_col_x, bento_row2_y, true),
             );
             raw.insert(
                 WidgetId::HeroClock,
-                WidgetPosition {
-                    x: hero_center_x,
-                    y: hero_top_y,
-                    visible: true,
-                },
+                WidgetPosition::new(hero_center_x, hero_top_y, true),
             );
         }
     }
@@ -663,7 +592,14 @@ pub fn compute_default_layout(
         if let Some(pos) = raw.get(&id) {
             result.insert(
                 id,
-                clamp_widget(id, pos.x, pos.y, safe_w, safe_h, pos.visible),
+                clamp_widget(
+                    id,
+                    *pos,
+                    Size {
+                        width: safe_w,
+                        height: safe_h,
+                    },
+                ),
             );
         }
     }
@@ -680,30 +616,17 @@ pub fn rescale_layout(layout: &WidgetLayout, from_size: Size, to_size: Size) -> 
     }
     let scale_x = f64::from(to_size.width) / f64::from(from_size.width);
     let scale_y = f64::from(to_size.height) / f64::from(from_size.height);
-    let to_scale = get_display_ui_scale(f64::from(to_size.width), f64::from(to_size.height));
     let fallback = compute_default_layout(to_size.width, to_size.height, LayoutPreset::Showcase);
     let mut result = BTreeMap::new();
 
     for id in WIDGET_IDS {
         if let Some(current) = layout.get(&id) {
-            let scaled = Point {
+            let scaled = WidgetPosition {
                 x: js_round_i32(f64::from(current.x) * scale_x),
                 y: js_round_i32(f64::from(current.y) * scale_y),
+                ..*current
             };
-            let clamped = clamp_position(
-                scaled,
-                get_scaled_widget_dimensions(id, to_scale),
-                to_size,
-                16,
-            );
-            result.insert(
-                id,
-                WidgetPosition {
-                    x: clamped.x,
-                    y: clamped.y,
-                    visible: current.visible,
-                },
-            );
+            result.insert(id, clamp_widget(id, scaled, to_size));
         } else if let Some(fb) = fallback.get(&id) {
             result.insert(id, *fb);
         }
@@ -856,10 +779,7 @@ pub fn create_initial_runtime_state(eco: Option<&EcoConfig>) -> WorkspaceRuntime
 }
 
 pub fn create_empty_dock_apps_snapshot() -> DockAppsSnapshot {
-    DockAppsSnapshot {
-        pinned: Vec::new(),
-        running: Vec::new(),
-    }
+    DockAppsSnapshot::default()
 }
 
 pub fn create_initial_pomodoro_state(durations: &PomodoroDurations) -> PomodoroState {
@@ -1294,6 +1214,12 @@ fn sanitize_eco(raw: Option<&Value>, fallback: &EcoConfig) -> EcoConfig {
     }
 }
 
+fn parse_widget_size(value: Option<f64>) -> Option<i32> {
+    value
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .map(|n| js_round_i32(n).max(1))
+}
+
 fn parse_widget_pos(raw: Option<&Value>) -> Option<WidgetPosition> {
     let obj = raw?.as_object()?;
     let x = parse_finite_f64(obj.get("x"))?;
@@ -1303,6 +1229,8 @@ fn parse_widget_pos(raw: Option<&Value>) -> Option<WidgetPosition> {
         x: js_round_i32(x),
         y: js_round_i32(y),
         visible,
+        width: parse_widget_size(parse_finite_f64(obj.get("width"))),
+        height: parse_widget_size(parse_finite_f64(obj.get("height"))),
     })
 }
 
@@ -1328,12 +1256,8 @@ fn sanitize_layouts(raw: Option<&Value>) -> LayoutsByDisplay {
         if !legacy_valid {
             continue;
         }
-        let hero_pos =
-            parse_widget_pos(obj.get(WidgetId::HeroClock.as_str())).unwrap_or(WidgetPosition {
-                x: -1,
-                y: -1,
-                visible: true,
-            });
+        let hero_pos = parse_widget_pos(obj.get(WidgetId::HeroClock.as_str()))
+            .unwrap_or(WidgetPosition::new(-1, -1, true));
         layout.insert(WidgetId::HeroClock, hero_pos);
         result.insert(display_key.clone(), layout);
     }
@@ -1709,11 +1633,11 @@ impl ConfigStore {
     }
 
     pub fn ensure_display_layout(&mut self, display_key: &str, work_area: Size) -> AppConfig {
-        let scale = get_display_ui_scale(f64::from(work_area.width), f64::from(work_area.height));
         let existing = self.config.layouts_by_display.get(display_key).cloned();
 
         let is_legacy_compact_default = existing.as_ref().is_some_and(|ex| {
             work_area.width < 1500
+                && ex.values().all(|p| p.width.is_none() && p.height.is_none())
                 && ex
                     .get(&WidgetId::Spotify)
                     .is_some_and(|p| p.x == 240 && p.y == 64)
@@ -1728,26 +1652,12 @@ impl ConfigStore {
                     .is_some_and(|p| p.x >= 912 && p.y == 304)
         });
 
-        let is_asymmetric_showcase = existing.as_ref().is_some_and(|ex| {
-            if self.config.active_scene != SceneId::Showcase {
-                return false;
-            }
-            let Some(spotify) = ex.get(&WidgetId::Spotify) else {
-                return false;
-            };
-            let Some(clock) = ex.get(&WidgetId::ClockWeather) else {
-                return false;
-            };
-            let clock_w = get_scaled_widget_dimensions(WidgetId::ClockWeather, scale).width;
-            (spotify.x - (work_area.width - clock_w - clock.x)).abs() > 6
-        });
-
         let needs_hero_placement = existing.as_ref().is_some_and(|ex| {
             ex.get(&WidgetId::HeroClock)
                 .is_none_or(|h| h.x < 0 || h.y < 0)
         });
 
-        if existing.is_none() || is_legacy_compact_default || is_asymmetric_showcase {
+        if existing.is_none() || is_legacy_compact_default {
             let mut fresh =
                 compute_default_layout(work_area.width, work_area.height, LayoutPreset::Showcase);
             if let Some(ex) = &existing {
@@ -1778,6 +1688,28 @@ impl ConfigStore {
                         },
                     );
                 }
+                for id in WIDGET_IDS {
+                    if let Some(pos) = ex.get(&id).copied() {
+                        ex.insert(id, clamp_widget(id, pos, work_area));
+                    }
+                }
+                self.config
+                    .layouts_by_display
+                    .insert(display_key.to_string(), ex);
+                self.persist_config();
+            }
+        } else if let Some(mut ex) = existing {
+            let mut clamped_changed = false;
+            for id in WIDGET_IDS {
+                if let Some(pos) = ex.get(&id).copied() {
+                    let next = clamp_widget(id, pos, work_area);
+                    if next != pos {
+                        ex.insert(id, next);
+                        clamped_changed = true;
+                    }
+                }
+            }
+            if clamped_changed {
                 self.config
                     .layouts_by_display
                     .insert(display_key.to_string(), ex);
@@ -1811,22 +1743,11 @@ impl ConfigStore {
                 .filter(|p| p.x >= 0 && p.y >= 0)
                 .or_else(|| fallback_layout.get(&id))
                 .copied()
-                .unwrap_or(WidgetPosition {
-                    x: 16,
-                    y: 16,
-                    visible: true,
-                });
+                .unwrap_or(WidgetPosition::new(16, 16, true));
             let visible = preset.widgets.get(&id).copied().unwrap_or(true);
             next_layout.insert(
                 id,
-                clamp_widget(
-                    id,
-                    source.x,
-                    source.y,
-                    work_area.width,
-                    work_area.height,
-                    visible,
-                ),
+                clamp_widget(id, WidgetPosition { visible, ..source }, work_area),
             );
         }
 
@@ -1989,26 +1910,26 @@ impl ConfigStore {
             .get(&widget_id)
             .or_else(|| default_layout.get(&widget_id))
             .copied()
-            .unwrap_or(WidgetPosition {
-                x: 16,
-                y: 16,
-                visible: true,
-            });
+            .unwrap_or(WidgetPosition::new(16, 16, true));
 
-        let scale = get_display_ui_scale(f64::from(work_area.width), f64::from(work_area.height));
-        let dim = get_scaled_widget_dimensions(widget_id, scale);
-        let pad = 16.0_f64;
-        let max_x = pad.max(f64::from(work_area.width - dim.width) - pad);
-        let max_y = pad.max(f64::from(work_area.height - dim.height) - pad);
-
-        let next_x = pos
-            .x
-            .map_or(prev_widget.x, |x| js_round_i32(clamp_f64(x, pad, max_x)));
-        let next_y = pos
-            .y
-            .map_or(prev_widget.y, |y| js_round_i32(clamp_f64(y, pad, max_y)));
+        let width =
+            parse_widget_size(pos.width).map(|w| w.min(widget_extent_limit(work_area.width)));
+        let height =
+            parse_widget_size(pos.height).map(|h| h.min(widget_extent_limit(work_area.height)));
+        let resized = width.is_some() || height.is_some();
         let next_visible = pos.visible.unwrap_or(prev_widget.visible);
         let visibility_changed = pos.visible.is_some_and(|v| v != prev_widget.visible);
+        let next = clamp_widget(
+            widget_id,
+            WidgetPosition {
+                x: pos.x.map_or(prev_widget.x, js_round_i32),
+                y: pos.y.map_or(prev_widget.y, js_round_i32),
+                visible: next_visible,
+                width: width.or(prev_widget.width),
+                height: height.or(prev_widget.height),
+            },
+            work_area,
+        );
 
         if visibility_changed {
             self.config.active_scene = SceneId::Custom;
@@ -2016,9 +1937,17 @@ impl ConfigStore {
         current_layout.insert(
             widget_id,
             WidgetPosition {
-                x: next_x,
-                y: next_y,
-                visible: next_visible,
+                x: if pos.x.is_some() || resized {
+                    next.x
+                } else {
+                    prev_widget.x
+                },
+                y: if pos.y.is_some() || resized {
+                    next.y
+                } else {
+                    prev_widget.y
+                },
+                ..next
             },
         );
         self.config
@@ -2251,7 +2180,7 @@ mod tests {
             WidgetPositionPatch {
                 x: Some(200.4),
                 y: Some(120.6),
-                visible: None,
+                ..Default::default()
             },
             wa,
         );
@@ -2270,14 +2199,68 @@ mod tests {
             "display-1",
             WidgetId::HeroClock,
             WidgetPositionPatch {
-                x: None,
-                y: None,
                 visible: Some(true),
+                ..Default::default()
             },
             wa,
         );
         assert_eq!(toggled.active_scene, SceneId::Custom);
         assert!(toggled.layouts_by_display["display-1"][&WidgetId::HeroClock].visible);
+    }
+
+    #[test]
+    fn resized_widgets_survive_restart_and_keep_size_until_layout_reset() {
+        let tmp = TempDir::new().unwrap();
+        let area = Size {
+            width: 1600,
+            height: 900,
+        };
+        let mut store = ConfigStore::with_dir(tmp.path().to_path_buf());
+        store.ensure_display_layout("1", area);
+        store.update_widget_position(
+            "1",
+            WidgetId::Spotify,
+            WidgetPositionPatch {
+                x: Some(151.0),
+                y: Some(127.0),
+                width: Some(10_000.0),
+                height: Some(291.0),
+                ..Default::default()
+            },
+            area,
+        );
+        drop(store);
+
+        let mut reopened = ConfigStore::with_dir(tmp.path().to_path_buf());
+        let config = reopened.ensure_display_layout("1", area);
+        let resized = config.layouts_by_display["1"][&WidgetId::Spotify];
+        assert_eq!((resized.x, resized.y), (16, 127));
+        assert_eq!((resized.width, resized.height), (Some(1568), Some(291)));
+
+        let hidden = reopened.update_widget_position(
+            "1",
+            WidgetId::Spotify,
+            WidgetPositionPatch {
+                visible: Some(false),
+                width: Some(-1.0),
+                ..Default::default()
+            },
+            area,
+        );
+        assert_eq!(
+            hidden.layouts_by_display["1"][&WidgetId::Spotify],
+            WidgetPosition {
+                visible: false,
+                ..resized
+            }
+        );
+        let scene = reopened.apply_scene("1", area, BuiltinSceneId::Showcase);
+        assert_eq!(scene.layouts_by_display["1"][&WidgetId::Spotify], resized);
+        let reset = reopened.reset_layout("1", area, Some(LayoutPreset::Showcase));
+        assert_eq!(
+            reset.layouts_by_display["1"][&WidgetId::Spotify].width,
+            None
+        );
     }
 
     #[test]

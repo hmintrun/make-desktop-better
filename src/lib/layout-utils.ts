@@ -36,6 +36,11 @@ export interface Point {
   y: number;
 }
 
+export type WidgetRect = Point & Size;
+export type ResizeCorner = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+
+export const WIDGET_PADDING = 16;
+
 export const WIDGET_DIMENSIONS: Record<WidgetId, Size> = {
   spotify: { width: 348, height: 224 },
   telemetry: { width: 348, height: 262 },
@@ -112,6 +117,55 @@ export function clampPosition<T extends Point>(
   const x = Math.min(maxX, Math.max(pad, Math.round(pos.x)));
   const y = Math.min(maxY, Math.max(pad, Math.round(pos.y)));
   return { ...pos, x, y };
+}
+
+export function getWidgetRect(
+  id: WidgetId,
+  position: WidgetPosition,
+  scale: number,
+  workArea: Size,
+): WidgetRect {
+  const defaults = getScaledWidgetDimensions(id, scale);
+  const fit = (value: number | undefined, fallback: number, extent: number) => {
+    const size = value !== undefined && Number.isFinite(value) && value > 0 ? value : fallback;
+    return Math.min(Math.max(1, Math.round(size)), Math.max(1, extent - 2 * WIDGET_PADDING));
+  };
+  const size = {
+    width: fit(position.width, defaults.width, workArea.width),
+    height: fit(position.height, defaults.height, workArea.height),
+  };
+  return { ...clampPosition({ x: position.x, y: position.y }, size, workArea), ...size };
+}
+
+export function resizeWidgetRect(
+  rect: WidgetRect,
+  corner: ResizeCorner,
+  delta: Point,
+  minimum: Size,
+  workArea: Size,
+): WidgetRect {
+  const fromLeft = corner.endsWith('left');
+  const fromTop = corner.startsWith('top');
+  const right = rect.x + rect.width;
+  const bottom = rect.y + rect.height;
+  const minWidth = Math.min(rect.width, minimum.width);
+  const minHeight = Math.min(rect.height, minimum.height);
+  const width = Math.min(
+    Math.round(rect.width + (fromLeft ? -delta.x : delta.x)),
+    fromLeft ? right - WIDGET_PADDING : workArea.width - rect.x - WIDGET_PADDING,
+  );
+  const height = Math.min(
+    Math.round(rect.height + (fromTop ? -delta.y : delta.y)),
+    fromTop ? bottom - WIDGET_PADDING : workArea.height - rect.y - WIDGET_PADDING,
+  );
+  const nextWidth = Math.max(minWidth, width);
+  const nextHeight = Math.max(minHeight, height);
+  return {
+    x: fromLeft ? right - nextWidth : rect.x,
+    y: fromTop ? bottom - nextHeight : rect.y,
+    width: nextWidth,
+    height: nextHeight,
+  };
 }
 
 /**
@@ -278,11 +332,12 @@ export function rescaleLayout(
       continue;
     }
     const scaled = {
+      ...current,
       x: Math.round(current.x * scaleX),
       y: Math.round(current.y * scaleY),
-      visible: current.visible,
     };
-    result[id] = clampPosition(scaled, getScaledWidgetDimensions(id, toScale), toSize, 16);
+    const { x, y } = getWidgetRect(id, scaled, toScale, toSize);
+    result[id] = { ...scaled, x, y };
   }
   return result;
 }

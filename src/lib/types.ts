@@ -91,9 +91,16 @@ export interface DockRunningWindow {
   iconDataUrl?: string | null;
 }
 
+export interface DockAppNotification {
+  id: number;
+  appId: string;
+  appName: string;
+}
+
 export interface DockAppsSnapshot {
   pinned: DockPinnedItem[];
   running: DockRunningWindow[];
+  notifications?: DockAppNotification[];
 }
 
 export interface DockActionPayload {
@@ -274,6 +281,8 @@ export interface WidgetPosition {
   x: number;
   y: number;
   visible: boolean;
+  width?: number;
+  height?: number;
 }
 
 export interface TodoItem {

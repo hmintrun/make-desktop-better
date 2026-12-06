@@ -117,8 +117,8 @@ export interface DemoBundle {
 }
 
 export function createDemoBundle(width = 1600, height = 960): DemoBundle {
-  const safeW = Math.max(960, width);
-  const safeH = Math.max(640, height);
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
   const display: DisplayInfo = {
     id: 1,
     label: 'Màn hình chính',

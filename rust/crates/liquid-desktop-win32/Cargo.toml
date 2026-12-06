@@ -15,6 +15,9 @@ serde = { version = "1.0", features = ["derive"] }
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
 windows = { version = "0.58", features = [
+    "ApplicationModel",
+    "Foundation_Collections",
+    "UI_Notifications_Management",
     "Win32_Devices_Bluetooth",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",

@@ -5,7 +5,8 @@
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use liquid_core::{
-    DockAction, DockActionPayload, DockAppsSnapshot, DockPinnedItem, DockRunningWindow,
+    DockAction, DockActionPayload, DockAppNotification, DockAppsSnapshot, DockPinnedItem,
+    DockRunningWindow,
 };
 use lru::LruCache;
 use std::cell::RefCell;
@@ -21,6 +22,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use windows::core::{w, Interface, PCWSTR};
+use windows::Foundation::{AsyncStatus, Collections::IVectorView, IAsyncOperation};
 use windows::Win32::Foundation::{
     CloseHandle, BOOL, FILETIME, HANDLE, HWND, LPARAM, LRESULT, RECT, TRUE, WAIT_TIMEOUT, WPARAM,
 };
@@ -70,11 +72,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterShellHookWindow, RegisterWindowMessageW, HMENU, HSHELL_REDRAW, HSHELL_WINDOWACTIVATED,
     HSHELL_WINDOWDESTROYED, WNDCLASSW, WS_POPUP,
 };
+use windows::UI::Notifications::{
+    Management::{UserNotificationListener, UserNotificationListenerAccessStatus},
+    NotificationKinds, UserNotification,
+};
 
 use crate::window_pinner::{is_ignored_window_class, WindowPinner};
 
 const DEBOUNCE_MS: u32 = 30;
 const RECONCILE_MS: u32 = 5000;
+const NOTIFICATION_POLL_MS: u32 = 2500;
 const MAX_ICON_CACHE_ENTRIES: usize = 512;
 const MAX_UWP_PID_CACHE_ENTRIES: usize = 256;
 const MAX_PROCESS_CACHE_ENTRIES: usize = 128;
@@ -360,7 +367,50 @@ struct TrackerShared {
     process_cache: Mutex<LruCache<u32, CachedProcess>>,
     pinned_cache: Mutex<PinnedCache>,
     attention: Mutex<WindowAttention>,
+    notifications: Mutex<Vec<DockAppNotification>>,
     last_emitted_sig: Mutex<String>,
+}
+
+type NotificationQuery = IAsyncOperation<IVectorView<UserNotification>>;
+
+fn poll_notifications(query: &mut Option<NotificationQuery>) -> Option<Vec<DockAppNotification>> {
+    let listener = UserNotificationListener::Current().ok()?;
+    if listener.GetAccessStatus().ok()? != UserNotificationListenerAccessStatus::Allowed {
+        if let Some(operation) = query.take() {
+            let _ = operation.Cancel();
+        }
+        return Some(Vec::new());
+    }
+
+    if query
+        .as_ref()
+        .is_some_and(|operation| matches!(operation.Status(), Ok(AsyncStatus::Started)))
+    {
+        return None;
+    }
+    let finished = query
+        .take()
+        .and_then(|operation| operation.GetResults().ok());
+    *query = listener
+        .GetNotificationsAsync(NotificationKinds::Toast)
+        .ok();
+    let mut notifications: Vec<_> = finished?
+        .into_iter()
+        .filter_map(|notification| {
+            let app = notification.AppInfo().ok()?;
+            Some(DockAppNotification {
+                id: notification.Id().ok()?,
+                app_id: app.AppUserModelId().ok()?.to_string_lossy(),
+                app_name: app
+                    .DisplayInfo()
+                    .and_then(|info| info.DisplayName())
+                    .map(|name| name.to_string_lossy())
+                    .unwrap_or_default(),
+            })
+        })
+        .collect();
+    notifications.sort_unstable();
+    Some(notifications)
 }
 
 struct HookPumpState {
@@ -368,6 +418,8 @@ struct HookPumpState {
     hooks: Vec<HWINEVENTHOOK>,
     debounce_timer_id: usize,
     reconcile_timer_id: usize,
+    notification_timer_id: usize,
+    notification_query: Option<NotificationQuery>,
     shell_hook_window: HWND,
 }
 
@@ -378,6 +430,8 @@ impl HookPumpState {
             hooks: Vec::new(),
             debounce_timer_id: 0,
             reconcile_timer_id: 0,
+            notification_timer_id: 0,
+            notification_query: None,
             shell_hook_window: HWND::default(),
         }
     }
@@ -443,9 +497,31 @@ impl HookPumpState {
                     self.reconcile_timer_id = id;
                 }
             }
+            if self.notification_timer_id == 0 {
+                // SAFETY: Asynchronous WinRT toast query polled gently on this message pump.
+                self.notification_timer_id =
+                    unsafe { SetTimer(HWND::default(), 0, NOTIFICATION_POLL_MS, None) };
+                self.refresh_notifications();
+            }
         } else {
             self.teardown();
         }
+    }
+
+    fn refresh_notifications(&mut self) -> bool {
+        let Some(next) = poll_notifications(&mut self.notification_query) else {
+            return false;
+        };
+        let mut previous = self
+            .shared
+            .notifications
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *previous == next {
+            return false;
+        }
+        *previous = next;
+        true
     }
 
     fn teardown(&mut self) {
@@ -464,6 +540,21 @@ impl HookPumpState {
             .pending
             .clear();
         self.cancel_debounce();
+        if self.notification_timer_id != 0 {
+            // SAFETY: Kills the notification poll timer created on this thread.
+            unsafe {
+                let _ = KillTimer(HWND::default(), self.notification_timer_id);
+            }
+            self.notification_timer_id = 0;
+        }
+        if let Some(operation) = self.notification_query.take() {
+            let _ = operation.Cancel();
+        }
+        self.shared
+            .notifications
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         if self.reconcile_timer_id != 0 {
             // SAFETY: Kills the reconciliation timer created on this thread.
             unsafe {
@@ -514,6 +605,7 @@ impl DockAppTracker {
                 )),
                 pinned_cache: Mutex::new(PinnedCache::default()),
                 attention: Mutex::new(WindowAttention::default()),
+                notifications: Mutex::new(Vec::new()),
                 last_emitted_sig: Mutex::new(String::new()),
             }),
         }
@@ -564,8 +656,8 @@ impl DockAppTracker {
 
     /// Synchronously collects a complete [`DockAppsSnapshot`] (pinned `.lnk` + running windows).
     pub fn get_snapshot(&self) -> DockAppsSnapshot {
-        let (pinned, running) = collect_snapshot_inputs(&self.shared);
-        build_snapshot(&self.shared, &pinned, running)
+        let (pinned, running, notifications) = collect_snapshot_inputs(&self.shared);
+        build_snapshot(&self.shared, &pinned, running, notifications)
     }
 
     /// Dispatches a high-level [`DockAction`] payload.
@@ -983,6 +1075,8 @@ fn dock_pump_thread(shared: Arc<TrackerShared>, ready_tx: mpsc::SyncSender<u32>)
                                 should_scan = true;
                             } else if timer_id == state.reconcile_timer_id {
                                 should_scan = true;
+                            } else if timer_id == state.notification_timer_id {
+                                should_scan = state.refresh_notifications();
                             }
                         }
                     });
@@ -1093,7 +1187,13 @@ unsafe extern "system" fn dock_win_event_callback(
     }
 
     ACTIVE_DOCK_PUMP.with(|slot| {
-        if let Some(state) = slot.borrow_mut().as_mut() {
+        let Ok(mut pump) = slot.try_borrow_mut() else {
+            let _ = unsafe {
+                PostThreadMessageW(GetCurrentThreadId(), WM_DOCK_WAKE, WPARAM(0), LPARAM(0))
+            };
+            return;
+        };
+        if let Some(state) = pump.as_mut() {
             if !state.shared.disposed.load(Ordering::Acquire)
                 && state.shared.tracking_enabled.load(Ordering::Acquire)
             {
@@ -1107,8 +1207,8 @@ fn emit_snapshot_if_needed(shared: &Arc<TrackerShared>, force_emit: bool) {
     if shared.disposed.load(Ordering::Acquire) {
         return;
     }
-    let (pinned, running) = collect_snapshot_inputs(shared);
-    let sig = snapshot_signature(&pinned, &running);
+    let (pinned, running, notifications) = collect_snapshot_inputs(shared);
+    let sig = snapshot_signature(&pinned, &running, &notifications);
     let should_emit = {
         let mut last = match shared.last_emitted_sig.lock() {
             Ok(g) => g,
@@ -1122,13 +1222,17 @@ fn emit_snapshot_if_needed(shared: &Arc<TrackerShared>, force_emit: bool) {
         }
     };
     if should_emit {
-        (shared.callback)(build_snapshot(shared, &pinned, running));
+        (shared.callback)(build_snapshot(shared, &pinned, running, notifications));
     }
 }
 
 fn collect_snapshot_inputs(
     shared: &Arc<TrackerShared>,
-) -> (Arc<Vec<DockPinnedItem>>, Vec<DockRunningWindow>) {
+) -> (
+    Arc<Vec<DockPinnedItem>>,
+    Vec<DockRunningWindow>,
+    Vec<DockAppNotification>,
+) {
     let pinned = scan_pinned_shortcuts(shared);
     let mut running = scan_running_windows(shared);
     shared
@@ -1136,13 +1240,19 @@ fn collect_snapshot_inputs(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .apply_to(&mut running);
-    (pinned, running)
+    let notifications = shared
+        .notifications
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    (pinned, running, notifications)
 }
 
 fn build_snapshot(
     shared: &Arc<TrackerShared>,
     pinned: &[DockPinnedItem],
     mut running: Vec<DockRunningWindow>,
+    notifications: Vec<DockAppNotification>,
 ) -> DockAppsSnapshot {
     for window in &mut running {
         let raw = window.hwnd.parse::<isize>().unwrap_or(0);
@@ -1158,10 +1268,15 @@ fn build_snapshot(
     DockAppsSnapshot {
         pinned: pinned.to_vec(),
         running,
+        notifications,
     }
 }
 
-fn snapshot_signature(pinned: &[DockPinnedItem], running: &[DockRunningWindow]) -> String {
+fn snapshot_signature(
+    pinned: &[DockPinnedItem],
+    running: &[DockRunningWindow],
+    notifications: &[DockAppNotification],
+) -> String {
     let mut sig = String::with_capacity(1024);
     sig.push_str("P:");
     for item in pinned {
@@ -1193,6 +1308,15 @@ fn snapshot_signature(pinned: &[DockPinnedItem], running: &[DockRunningWindow]) 
             sig.push('|');
             sig.push_str(&token.to_string());
         }
+        sig.push(';');
+    }
+    sig.push_str("N:");
+    for notification in notifications {
+        sig.push_str(&notification.id.to_string());
+        sig.push('|');
+        sig.push_str(&notification.app_id);
+        sig.push('|');
+        sig.push_str(&notification.app_name);
         sig.push(';');
     }
 

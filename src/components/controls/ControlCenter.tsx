@@ -1510,17 +1510,22 @@ export const ControlCenter = React.memo(function ControlCenter({
                   {config.layoutLocked ? (
                     <>
                       <Lock className="w-3 h-3" />
-                      <span>Đã khóa vị trí</span>
+                      <span>Đã khóa bố cục</span>
                     </>
                   ) : (
                     <>
                       <Unlock className="w-3 h-3" />
-                      <span>Cho phép kéo thả</span>
+                      <span>Đang mở khóa bố cục</span>
                     </>
                   )}
                 </button>
                 <span className={`text-[10px] ${mutedText}`}>Bố cục nhanh</span>
               </div>
+              {!config.layoutLocked && (
+                <p className={`text-[10px] ${mutedText}`}>
+                  Kéo widget để di chuyển. Kéo một góc để đổi kích thước.
+                </p>
+              )}
               <div className="grid grid-cols-4 gap-1">
                 {PRESETS.map((preset) => (
                   <button
