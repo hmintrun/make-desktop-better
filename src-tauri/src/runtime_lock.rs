@@ -11,7 +11,7 @@ pub struct StudioLock {
 fn studio_pipe_name(user_data: &Path) -> String {
     use sha1::{Digest, Sha1};
 
-    // Keep this path normalization and hash in sync with electron/runtime-lock.ts.
+    // Deterministic SHA-1 pipe name derived from the normalized user-data directory path.
     let key = user_data
         .to_string_lossy()
         .replace('/', "\\")
@@ -36,7 +36,7 @@ impl StudioLock {
             .encode_utf16()
             .chain([0])
             .collect();
-        // The first-instance flag matches the one used by Node's named-pipe server.
+        // Enforce single-instance ownership via FILE_FLAG_FIRST_PIPE_INSTANCE.
         let pipe = unsafe {
             CreateNamedPipeW(
                 PCWSTR(name.as_ptr()),

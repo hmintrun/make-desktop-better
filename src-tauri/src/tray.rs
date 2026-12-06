@@ -11,7 +11,7 @@ use tauri::{AppHandle, Manager, Wry};
 
 pub const TRAY_ID: &str = "liquid-tray";
 
-/// Generates a procedural 32x32 RGBA Liquid Orb icon matching `electron/tray.ts` shading.
+/// Generates a procedural 32x32 RGBA Liquid Orb tray icon with glass specular and Fresnel shading.
 pub fn generate_liquid_orb_rgba(size: u32) -> Vec<u8> {
     let s = size as usize;
     let mut rgba = vec![0u8; s * s * 4];

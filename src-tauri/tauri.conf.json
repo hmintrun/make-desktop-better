@@ -11,7 +11,7 @@
     "withGlobalTauri": false,
     "windows": [],
     "security": {
-      "csp": null,
+      "csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://liquid-asset.localhost https://liquid-asset.localhost; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost http://liquid-asset.localhost https://liquid-asset.localhost",
       "capabilities": ["default"]
     }
   },

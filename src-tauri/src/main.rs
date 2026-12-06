@@ -49,6 +49,16 @@ fn build_cors_error_response(status: StatusCode, body: &'static [u8]) -> Respons
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
+fn wallpaper_current_cache_control(parsed_url: Option<&url::Url>) -> &'static str {
+    let has_version =
+        parsed_url.is_some_and(|u| u.query_pairs().any(|(k, v)| k == "v" && !v.is_empty()));
+    if has_version {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-store"
+    }
+}
+
 fn handle_liquid_asset_request(
     wallpaper: WallpaperManager,
     request: tauri::http::Request<Vec<u8>>,
@@ -74,11 +84,12 @@ fn handle_liquid_asset_request(
         .unwrap_or_else(|_| request.uri().path().to_string());
 
     if path == "/wallpaper/current" {
+        let cache_control = wallpaper_current_cache_control(parsed_url.as_ref().ok());
         let resp = match wallpaper.get_current_bytes() {
             Some((bytes, mime)) => Response::builder()
                 .status(StatusCode::OK)
                 .header("Content-Type", mime)
-                .header("Cache-Control", "no-store")
+                .header("Cache-Control", cache_control)
                 .header("Access-Control-Allow-Origin", "*")
                 .header("X-Content-Type-Options", "nosniff")
                 .body((*bytes).clone())
@@ -282,4 +293,33 @@ fn main() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wallpaper_current_uses_immutable_cache_when_version_query_present() {
+        let versioned =
+            url::Url::parse("http://liquid-asset.localhost/wallpaper/current?v=9a8b7c").unwrap();
+        assert_eq!(
+            wallpaper_current_cache_control(Some(&versioned)),
+            "public, max-age=31536000, immutable"
+        );
+
+        let unversioned =
+            url::Url::parse("http://liquid-asset.localhost/wallpaper/current").unwrap();
+        assert_eq!(
+            wallpaper_current_cache_control(Some(&unversioned)),
+            "no-store"
+        );
+
+        let empty_version =
+            url::Url::parse("http://liquid-asset.localhost/wallpaper/current?v=").unwrap();
+        assert_eq!(
+            wallpaper_current_cache_control(Some(&empty_version)),
+            "no-store"
+        );
+    }
 }

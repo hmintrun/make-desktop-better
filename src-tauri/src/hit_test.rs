@@ -11,9 +11,12 @@ use windows::Win32::Foundation::POINT;
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
-const TICK_INTERVAL: Duration = Duration::from_millis(33);
+const TICK_INTERVAL_MOVING: Duration = Duration::from_millis(25);
+const TICK_INTERVAL_ACTIVE: Duration = Duration::from_millis(33);
+const TICK_INTERVAL_IDLE: Duration = Duration::from_millis(110);
+const STATIONARY_RELAX_AFTER: Duration = Duration::from_millis(250);
 
-// Island top-edge dwell peek constants (parity with electron/main.ts)
+// Island top-edge dwell peek constants
 pub const EDGE_TRIGGER_HALF_WIDTH: f64 = 95.0;
 pub const EDGE_TRIGGER_TOP_PX: f64 = 3.0;
 pub const EDGE_TRIGGER_DWELL_MS: u64 = 180;
@@ -22,7 +25,7 @@ pub const PEEK_CORRIDOR_HALF_WIDTH: f64 = 150.0;
 pub const PEEK_CORRIDOR_HEIGHT: f64 = 64.0;
 pub const PEEK_LEAVE_DELAY_MS: u64 = 320;
 
-// Dock bottom-edge dwell peek constants (parity with electron/main.ts)
+// Dock bottom-edge dwell peek constants
 pub const DOCK_MAX_WIDTH: f64 = 1760.0;
 pub const DOCK_EDGE_TRIGGER_BOTTOM_PX: f64 = 20.0;
 pub const DOCK_EDGE_DWELL_MS: u64 = 120;
@@ -160,6 +163,13 @@ pub struct EdgePeekTransitions {
 }
 
 impl EdgePeekStateMachine {
+    pub fn has_active_timer(&self) -> bool {
+        self.island_hover_since.is_some()
+            || self.island_leave_since.is_some()
+            || self.dock_hover_since.is_some()
+            || self.dock_leave_since.is_some()
+    }
+
     pub fn reset_island_timers(&mut self) {
         self.island_hover_since = None;
         self.island_leave_since = None;
@@ -343,11 +353,22 @@ struct HitTestInner {
     island: WindowHitState,
     dock: WindowHitState,
     edge: EdgePeekStateMachine,
+    last_cursor: Option<(i32, i32)>,
+    stationary_since: Instant,
+    dirty: bool,
 }
 
 impl HitTestInner {
+    fn all_windows_parked(&self) -> bool {
+        self.desktop.non_interactive
+            && self.island.non_interactive
+            && self.dock.non_interactive
+            && !self.edge.island_auto_hide_active
+            && !self.edge.dock_auto_hide_active
+    }
+
     fn is_active(&self) -> bool {
-        self.studio_enabled && !self.fullscreen_active
+        self.studio_enabled && !self.fullscreen_active && !self.all_windows_parked()
     }
 
     fn slot_mut(&mut self, kind: WindowKind) -> &mut WindowHitState {
@@ -356,6 +377,72 @@ impl HitTestInner {
             WindowKind::Island => &mut self.island,
             WindowKind::Dock => &mut self.dock,
         }
+    }
+
+    fn evaluate_tick(
+        &mut self,
+        cursor: Option<(i32, i32)>,
+        now: Instant,
+    ) -> ([(isize, bool); 3], usize, EdgePeekTransitions, Duration) {
+        let mut updates = [(0isize, false); 3];
+        let mut update_count = 0usize;
+        let mut transitions = EdgePeekTransitions::default();
+
+        let Some((px, py)) = cursor else {
+            self.dirty = false;
+            return (updates, 0, transitions, TICK_INTERVAL_IDLE);
+        };
+
+        let cursor_moved = self.last_cursor != Some((px, py));
+        if cursor_moved {
+            self.last_cursor = Some((px, py));
+            self.stationary_since = now;
+        }
+        let was_dirty = std::mem::replace(&mut self.dirty, false);
+
+        if !cursor_moved && !was_dirty && !self.edge.has_active_timer() {
+            let wait =
+                if now.saturating_duration_since(self.stationary_since) >= STATIONARY_RELAX_AFTER {
+                    TICK_INTERVAL_IDLE
+                } else {
+                    TICK_INTERVAL_ACTIVE
+                };
+            return (updates, 0, transitions, wait);
+        }
+
+        for slot in [&mut self.desktop, &mut self.island, &mut self.dock] {
+            if slot.hwnd == 0 {
+                continue;
+            }
+            let ignore = slot.compute_should_ignore_mouse(px, py);
+            if slot.last_click_through != Some(ignore) {
+                slot.last_click_through = Some(ignore);
+                updates[update_count] = (slot.hwnd, ignore);
+                update_count += 1;
+            }
+        }
+
+        let disp_coords = self.active_display.as_ref().map(|disp| {
+            (
+                disp.physical_point_to_dip(px, py),
+                disp.effective_work_area_dip(self.effective_auto_hide),
+            )
+        });
+        if let Some(((dip_x, dip_y), wa_dip)) = disp_coords {
+            transitions = self.edge.tick(dip_x, dip_y, wa_dip, now);
+        }
+
+        let wait = if cursor_moved {
+            TICK_INTERVAL_MOVING
+        } else if self.edge.has_active_timer() {
+            TICK_INTERVAL_ACTIVE
+        } else if now.saturating_duration_since(self.stationary_since) >= STATIONARY_RELAX_AFTER {
+            TICK_INTERVAL_IDLE
+        } else {
+            TICK_INTERVAL_ACTIVE
+        };
+
+        (updates, update_count, transitions, wait)
     }
 }
 
@@ -368,10 +455,10 @@ struct HitTestShared {
     disposed: AtomicBool,
 }
 
-/// Native Win32 33ms cursor hit-test & edge dwell peek engine.
+/// Native Win32 adaptive cursor hit-test & edge dwell peek engine.
 ///
-/// Parks completely on a `Condvar` (0% CPU) whenever Studio is disabled or a fullscreen
-/// application is active.
+/// Parks completely on a `Condvar` (0% CPU) whenever Studio is disabled, a fullscreen
+/// application is active, or all windows are non-interactive with no active edge-peek triggers.
 pub struct HitTestCoordinator {
     shared: Arc<HitTestShared>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -397,6 +484,9 @@ impl HitTestCoordinator {
                 island: WindowHitState::default(),
                 dock: WindowHitState::default(),
                 edge: EdgePeekStateMachine::default(),
+                last_cursor: None,
+                stationary_since: Instant::now(),
+                dirty: true,
             }),
             condvar: Condvar::new(),
             pinner,
@@ -425,6 +515,7 @@ impl HitTestCoordinator {
         scale_factor: f64,
     ) {
         let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.dirty = true;
         let slot = guard.slot_mut(kind);
         if slot.hwnd != hwnd {
             slot.last_click_through = None;
@@ -440,6 +531,7 @@ impl HitTestCoordinator {
 
     pub fn clear_window(&self, kind: WindowKind) {
         let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.dirty = true;
         let slot = guard.slot_mut(kind);
         slot.hwnd = 0;
         slot.rects.clear();
@@ -448,6 +540,7 @@ impl HitTestCoordinator {
 
     pub fn update_interactive_rects(&self, kind: WindowKind, rects: Vec<InteractiveRect>) {
         let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.dirty = true;
         let slot = guard.slot_mut(kind);
         slot.rects = rects;
         self.shared.condvar.notify_all();
@@ -459,6 +552,7 @@ impl HitTestCoordinator {
         }
         {
             let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.dirty = true;
             let slot = guard.slot_mut(kind);
             slot.hwnd = hwnd;
             slot.last_click_through = Some(ignore);
@@ -470,6 +564,7 @@ impl HitTestCoordinator {
     pub fn force_click_through(&self, kind: WindowKind, ignore: bool) {
         let hwnd_to_update = {
             let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.dirty = true;
             let slot = guard.slot_mut(kind);
             if slot.hwnd != 0 && slot.last_click_through != Some(ignore) {
                 slot.last_click_through = Some(ignore);
@@ -507,6 +602,7 @@ impl HitTestCoordinator {
         let cursor_phys = get_cursor_pos_physical();
         let hwnd_to_update = {
             let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.dirty = true;
             let slot = guard.slot_mut(kind);
             if slot.hwnd == 0 {
                 None
@@ -533,6 +629,14 @@ impl HitTestCoordinator {
         };
         let hwnd_to_update = {
             let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let slot_changed = {
+                let slot = guard.slot_mut(kind);
+                slot.non_interactive != non_interactive
+                    || slot.force_interactive != force_interactive
+            };
+            if slot_changed {
+                guard.dirty = true;
+            }
             let slot = guard.slot_mut(kind);
             slot.non_interactive = non_interactive;
             slot.force_interactive = force_interactive;
@@ -572,9 +676,14 @@ impl HitTestCoordinator {
 
     pub fn set_display_context(&self, display: PhysicalDisplayInfo, effective_auto_hide: bool) {
         let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.active_display = Some(display);
-        guard.effective_auto_hide = effective_auto_hide;
-        self.shared.condvar.notify_all();
+        let changed = guard.active_display.as_ref() != Some(&display)
+            || guard.effective_auto_hide != effective_auto_hide;
+        if changed {
+            guard.active_display = Some(display);
+            guard.effective_auto_hide = effective_auto_hide;
+            guard.dirty = true;
+            self.shared.condvar.notify_all();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -591,6 +700,17 @@ impl HitTestCoordinator {
     ) {
         let hwnds_to_park = {
             let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let flags_changed = guard.studio_enabled != studio_enabled
+                || guard.fullscreen_active != fullscreen_active
+                || guard.edge.island_auto_hide_active != island_auto_hide_active
+                || guard.edge.island_expanded != island_expanded
+                || guard.edge.island_peeked != island_peeked
+                || guard.edge.dock_auto_hide_active != dock_auto_hide_active
+                || guard.edge.dock_popover_open != dock_popover_open
+                || guard.edge.dock_peeked != dock_peeked;
+            if flags_changed {
+                guard.dirty = true;
+            }
             guard.studio_enabled = studio_enabled;
             guard.fullscreen_active = fullscreen_active;
             guard.edge.fullscreen_active = fullscreen_active;
@@ -608,6 +728,8 @@ impl HitTestCoordinator {
             }
 
             if !guard.is_active() {
+                guard.last_cursor = None;
+                guard.dirty = true;
                 let inner = &mut *guard;
                 let mut list = Vec::new();
                 for slot in [&mut inner.desktop, &mut inner.island, &mut inner.dock] {
@@ -671,45 +793,27 @@ fn run_hit_test_loop(shared: Arc<HitTestShared>) {
             return;
         }
 
-        let (cursor_updates, edge_transitions) = {
+        let (cursor_updates, update_count, edge_transitions, next_wait) = {
             let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-            while !shared.disposed.load(Ordering::Acquire) && !guard.is_active() {
-                guard = shared
-                    .condvar
-                    .wait(guard)
-                    .unwrap_or_else(|e| e.into_inner());
+            if !guard.is_active() {
+                guard.last_cursor = None;
+                guard.dirty = true;
+                while !shared.disposed.load(Ordering::Acquire) && !guard.is_active() {
+                    guard = shared
+                        .condvar
+                        .wait(guard)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
             }
             if shared.disposed.load(Ordering::Acquire) {
                 return;
             }
 
-            let mut updates: Vec<(isize, bool)> = Vec::with_capacity(3);
-            let mut transitions = EdgePeekTransitions::default();
-
-            if let Some((px, py)) = get_cursor_pos_physical() {
-                let inner = &mut *guard;
-                for slot in [&mut inner.desktop, &mut inner.island, &mut inner.dock] {
-                    if slot.hwnd == 0 {
-                        continue;
-                    }
-                    let ignore = slot.compute_should_ignore_mouse(px, py);
-                    if slot.last_click_through != Some(ignore) {
-                        slot.last_click_through = Some(ignore);
-                        updates.push((slot.hwnd, ignore));
-                    }
-                }
-
-                if let Some(disp) = inner.active_display.clone() {
-                    let (dip_x, dip_y) = disp.physical_point_to_dip(px, py);
-                    let wa_dip = disp.effective_work_area_dip(inner.effective_auto_hide);
-                    transitions = inner.edge.tick(dip_x, dip_y, wa_dip, Instant::now());
-                }
-            }
-
-            (updates, transitions)
+            let cursor = get_cursor_pos_physical();
+            guard.evaluate_tick(cursor, Instant::now())
         };
 
-        for (hwnd, ignore) in cursor_updates {
+        for &(hwnd, ignore) in &cursor_updates[..update_count] {
             shared.pinner.set_click_through(hwnd, ignore);
         }
         if let Some(peeked) = edge_transitions.island_peek_changed {
@@ -723,10 +827,12 @@ fn run_hit_test_loop(shared: Arc<HitTestShared>) {
         if shared.disposed.load(Ordering::Acquire) {
             return;
         }
-        let _ = shared
-            .condvar
-            .wait_timeout(guard, TICK_INTERVAL)
-            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_active() {
+            let _ = shared
+                .condvar
+                .wait_timeout(guard, next_wait)
+                .unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -965,5 +1071,158 @@ mod tests {
             None
         );
         assert_eq!(slot.last_click_through, Some(true));
+    }
+
+    #[test]
+    fn adaptive_tick_skips_stationary_math_relaxes_after_250ms_and_snaps_back_on_move() {
+        use liquid_core::DisplayInfo;
+
+        let t0 = Instant::now();
+        let disp = PhysicalDisplayInfo {
+            info: DisplayInfo {
+                id: 1,
+                label: "Primary".to_string(),
+                is_primary: true,
+                bounds: DisplayRect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                work_area: DisplayRect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1032,
+                },
+                scale_factor: 1.0,
+            },
+            phys_bounds: DisplayRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            phys_work_area: DisplayRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1032,
+            },
+        };
+
+        let mut inner = HitTestInner {
+            studio_enabled: true,
+            fullscreen_active: false,
+            active_display: Some(disp),
+            effective_auto_hide: false,
+            desktop: WindowHitState {
+                hwnd: 0x101,
+                origin_phys_x: 0,
+                origin_phys_y: 0,
+                width_phys: 1920,
+                height_phys: 1032,
+                scale_factor: 1.0,
+                rects: vec![InteractiveRect {
+                    x: 100.0,
+                    y: 100.0,
+                    width: 200.0,
+                    height: 150.0,
+                }],
+                non_interactive: false,
+                force_interactive: false,
+                last_click_through: Some(true),
+            },
+            island: WindowHitState::default(),
+            dock: WindowHitState::default(),
+            edge: EdgePeekStateMachine {
+                island_auto_hide_active: true,
+                ..EdgePeekStateMachine::default()
+            },
+            last_cursor: None,
+            stationary_since: t0,
+            dirty: true,
+        };
+
+        // 1. First cursor observation inside widget rect -> updates click-through, snaps to 25ms
+        let (updates, count, _, wait1) = inner.evaluate_tick(Some((150, 150)), t0);
+        assert_eq!(count, 1);
+        assert_eq!(updates[0], (0x101, false));
+        assert_eq!(wait1, TICK_INTERVAL_MOVING);
+        assert!(!inner.dirty);
+
+        // 2. Stationary cursor at +100ms (< 250ms) -> skips math, keeps 33ms active wait
+        let (_, count2, _, wait2) =
+            inner.evaluate_tick(Some((150, 150)), t0 + Duration::from_millis(100));
+        assert_eq!(count2, 0);
+        assert_eq!(wait2, TICK_INTERVAL_ACTIVE);
+
+        // 3. Stationary cursor at +260ms (>= 250ms) -> relaxes wait to 110ms
+        let (_, count3, _, wait3) =
+            inner.evaluate_tick(Some((150, 150)), t0 + Duration::from_millis(260));
+        assert_eq!(count3, 0);
+        assert_eq!(wait3, TICK_INTERVAL_IDLE);
+
+        // 4. Rect update sets dirty=true -> re-evaluates even while stationary!
+        inner.desktop.rects.clear();
+        inner.dirty = true;
+        let (updates4, count4, _, wait4) =
+            inner.evaluate_tick(Some((150, 150)), t0 + Duration::from_millis(300));
+        assert_eq!(count4, 1);
+        assert_eq!(updates4[0], (0x101, true));
+        assert_eq!(wait4, TICK_INTERVAL_IDLE);
+
+        // 5. Moving cursor to top edge -> snaps back to 25ms & starts dwell timer; stationary dwell keeps 33ms
+        let t_move = t0 + Duration::from_millis(400);
+        let (_, _, tr_move, wait_move) = inner.evaluate_tick(Some((960, 1)), t_move);
+        assert_eq!(tr_move.island_peek_changed, None);
+        assert_eq!(wait_move, TICK_INTERVAL_MOVING);
+        assert!(inner.edge.has_active_timer());
+
+        let (_, _, tr_dwell, wait_dwell) =
+            inner.evaluate_tick(Some((960, 1)), t_move + Duration::from_millis(100));
+        assert_eq!(tr_dwell.island_peek_changed, None);
+        assert_eq!(wait_dwell, TICK_INTERVAL_ACTIVE);
+
+        let (_, _, tr_fire, _) =
+            inner.evaluate_tick(Some((960, 1)), t_move + Duration::from_millis(190));
+        assert_eq!(tr_fire.island_peek_changed, Some(true));
+        assert!(!inner.edge.has_active_timer());
+    }
+
+    #[test]
+    fn parks_when_all_windows_non_interactive_and_no_auto_hide_edges() {
+        let mut inner = HitTestInner {
+            studio_enabled: true,
+            fullscreen_active: false,
+            active_display: None,
+            effective_auto_hide: false,
+            desktop: WindowHitState {
+                non_interactive: true,
+                ..WindowHitState::default()
+            },
+            island: WindowHitState {
+                non_interactive: true,
+                ..WindowHitState::default()
+            },
+            dock: WindowHitState {
+                non_interactive: true,
+                ..WindowHitState::default()
+            },
+            edge: EdgePeekStateMachine::default(),
+            last_cursor: None,
+            stationary_since: Instant::now(),
+            dirty: true,
+        };
+
+        assert!(!inner.is_active());
+
+        // Enabling edge auto-hide keeps coordinator active for edge dwell detection
+        inner.edge.island_auto_hide_active = true;
+        assert!(inner.is_active());
+
+        inner.edge.island_auto_hide_active = false;
+        inner.desktop.non_interactive = false;
+        assert!(inner.is_active());
     }
 }

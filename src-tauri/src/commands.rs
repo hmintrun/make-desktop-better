@@ -75,8 +75,11 @@ fn shell_open_uri(_uri: &str) {}
 // ---- All 28 Tauri v2 Commands matching `src/lib/tauri-api.ts` ----
 
 #[tauri::command]
-pub fn get_initial_state(state: State<'_, Arc<AppState>>) -> InitialStatePayload {
-    state.get_initial_state()
+pub fn get_initial_state(
+    window: tauri::WebviewWindow<Wry>,
+    state: State<'_, Arc<AppState>>,
+) -> InitialStatePayload {
+    state.get_initial_state(window.label())
 }
 
 #[tauri::command]
@@ -333,11 +336,12 @@ pub fn request_system_status(state: State<'_, Arc<AppState>>) {
 
 #[tauri::command]
 pub fn update_pomodoro(
+    window: tauri::WebviewWindow<Wry>,
     app: AppHandle<Wry>,
     app_state: State<'_, Arc<AppState>>,
     state: PomodoroState,
 ) {
-    app_state.update_pomodoro(&app, state);
+    app_state.update_pomodoro(&app, window.label(), state);
 }
 
 #[tauri::command]
