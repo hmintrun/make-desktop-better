@@ -14,6 +14,8 @@ import type {
   IslandAutoHideState,
   LayoutPreset,
   LiquidAPI,
+  LyricsPayload,
+  LyricsQuery,
   MediaState,
   PerformanceMode,
   PomodoroState,
@@ -289,6 +291,17 @@ export function createTauriLiquidAPI(): LiquidAPI {
 
     refreshWeather(): Promise<void> {
       return invoke<void>('refresh_weather', {});
+    },
+
+    getLyrics(query: LyricsQuery): Promise<LyricsPayload> {
+      return invoke<LyricsPayload>('get_lyrics', {
+        query: {
+          title: query.title,
+          artist: query.artist ?? '',
+          album: query.album ?? '',
+          durationSec: query.durationSec ?? 0,
+        },
+      });
     },
 
     updatePomodoro(state: PomodoroState): void {

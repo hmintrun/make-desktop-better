@@ -1,9 +1,9 @@
 use crate::state::AppState;
 use liquid_core::{
     AppConfig, BuiltinSceneId, CityResult, CityTarget, DockAction, DockActionPayload,
-    DockPinnedItem, InitialStatePayload, InteractiveRect, LayoutPreset, MediaAction,
-    PerformanceMode, PomodoroState, SystemControlAction, TrayIconActionKind, TrayIconActionPayload,
-    WidgetId, WidgetPositionPatch, WindowKind,
+    DockPinnedItem, InitialStatePayload, InteractiveRect, LayoutPreset, LyricsPayload, LyricsQuery,
+    MediaAction, PerformanceMode, PomodoroState, SystemControlAction, TrayIconActionKind,
+    TrayIconActionPayload, WidgetId, WidgetPositionPatch, WindowKind,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -201,6 +201,14 @@ pub async fn refresh_weather(
 ) -> Result<(), String> {
     state.refresh_weather(&app, true).await;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn get_lyrics(
+    state: State<'_, Arc<AppState>>,
+    query: LyricsQuery,
+) -> Result<LyricsPayload, String> {
+    Ok(state.lyrics.get_lyrics(&query).await)
 }
 
 #[tauri::command]

@@ -166,6 +166,20 @@ describe('Tauri v2 Frontend Bridge (src/lib/tauri-api.ts)', () => {
     await api.refreshWeather();
     expect(invokeMock).toHaveBeenLastCalledWith('refresh_weather', {});
 
+    await api.getLyrics?.({
+      title: 'Nơi Này Có Anh',
+      artist: 'Sơn Tùng M-TP',
+      durationSec: 260,
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith('get_lyrics', {
+      query: {
+        title: 'Nơi Này Có Anh',
+        artist: 'Sơn Tùng M-TP',
+        album: '',
+        durationSec: 260,
+      },
+    });
+
     api.mediaAction('playPause');
     expect(invokeMock).toHaveBeenLastCalledWith('media_action', {
       action: 'playPause',

@@ -13,6 +13,8 @@ import {
 } from 'lucide-react';
 import type { AudioSpectrumState, MediaState, PerformanceMode, ResolvedTheme } from '../../lib/types';
 import { formatTimeMmSs, interpolateMediaPosition } from '../../lib/formatters';
+import { useTrackLyrics } from '../../lib/lyrics';
+import { SyncedLyricsView } from './SyncedLyricsView';
 
 export type AudioInput =
   | AudioSpectrumState
@@ -608,6 +610,7 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
   onOpenSpotify,
 }: SpotifyWidgetProps) {
   const [artMode, setArtMode] = useState<'card' | 'vinyl'>('card');
+  const [visualMode, setVisualMode] = useState<'lyrics' | 'wave'>('lyrics');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [dragFraction, setDragFraction] = useState<number | null>(null);
   const [showVolume, setShowVolume] = useState(false);
@@ -626,16 +629,26 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
   );
   const isPlaying = media?.status === 'Playing';
   const animationsAllowed = !frozen && ecoMode !== 'ultraLight';
+  const { payload: lyricsPayload, loading: lyricsLoading } = useTrackLyrics(
+    media,
+    hasTrack && visualMode === 'lyrics',
+  );
+  const showLyricsStrip =
+    visualMode === 'lyrics' &&
+    (lyricsLoading ||
+      Boolean(lyricsPayload?.instrumental) ||
+      (lyricsPayload?.lines.length ?? 0) > 0);
 
-  // Lightweight 500ms progress timer while playing (paused when frozen)
+  // Lightweight progress timer while playing (250ms when synced lyrics active, paused when frozen)
   useEffect(() => {
     setNowMs(Date.now());
     if (!isPlaying || frozen) return;
+    const intervalMs = showLyricsStrip ? 250 : 500;
     const id = window.setInterval(() => {
       setNowMs(Date.now());
-    }, 500);
+    }, intervalMs);
     return () => window.clearInterval(id);
-  }, [isPlaying, frozen, media?.positionSec, media?.updatedAt, media?.title]);
+  }, [isPlaying, frozen, showLyricsStrip, media?.positionSec, media?.updatedAt, media?.title]);
 
   const durationSec = Math.max(0, media?.durationSec ?? 0);
   const interpolatedSec = interpolateMediaPosition(media, nowMs);
@@ -826,6 +839,19 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
                 · {isPlaying ? 'Đang phát' : 'Tạm dừng'}
               </span>
             </span>
+
+            <button
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                setVisualMode((prev) => (prev === 'lyrics' ? 'wave' : 'lyrics'));
+              }}
+              className={`px-2 py-0.5 rounded-full text-[9.5px] font-semibold border cursor-pointer transition-colors ${pillSurface}`}
+              title={visualMode === 'lyrics' ? 'Chuyển sang sóng âm' : 'Chuyển sang lời bài hát'}
+            >
+              {visualMode === 'lyrics' ? 'Lời nhạc' : 'Sóng âm'}
+            </button>
           </div>
 
           <MarqueeTitle
@@ -846,19 +872,35 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
         </div>
       </div>
 
-      {/* Row 2: 16-band HTML5 Canvas Audio Spectrum */}
+      {/* Row 2: Synced Lyrics Strip (with automatic or manual 16-band Audio Spectrum fallback) */}
       <div className="my-0.5">
-        <AudioSpectrumCanvas
-          bands={audio && 'bands' in audio ? audio.bands : undefined}
-          subscribeAudio={subscribeAudio}
-          isPlaying={Boolean(isPlaying)}
-          frozen={!animationsAllowed}
-          accentColor={ambientColor}
-          theme={theme}
-          height={40}
-          barCount={16}
-          mirror
-        />
+        {showLyricsStrip ? (
+          <SyncedLyricsView
+            lines={lyricsPayload?.lines ?? []}
+            synced={Boolean(lyricsPayload?.synced)}
+            instrumental={Boolean(lyricsPayload?.instrumental)}
+            loading={lyricsLoading}
+            positionSec={displayPosSec}
+            isPlaying={Boolean(isPlaying)}
+            animate={animationsAllowed}
+            accentColor={ambientColor}
+            theme={theme}
+            height={42}
+            onSeek={(sec) => onMediaAction('seek', Number(sec.toFixed(2)))}
+          />
+        ) : (
+          <AudioSpectrumCanvas
+            bands={audio && 'bands' in audio ? audio.bands : undefined}
+            subscribeAudio={subscribeAudio}
+            isPlaying={Boolean(isPlaying)}
+            frozen={!animationsAllowed}
+            accentColor={ambientColor}
+            theme={theme}
+            height={40}
+            barCount={16}
+            mirror
+          />
+        )}
       </div>
 
       {/* Row 3: Smooth Seek Bar + Timestamps */}

@@ -5,6 +5,7 @@ import {
   formatTimeMmSs,
   interpolateMediaPosition,
 } from '../src/lib/formatters';
+import { findActiveLyricIndex } from '../src/lib/lyrics';
 import type { MediaState } from '../src/lib/types';
 
 function makeMedia(overrides: Partial<MediaState> = {}): MediaState {
@@ -113,6 +114,23 @@ describe('formatters', () => {
       expect(describeWmoWeather(95, true)).toEqual({ label: 'Dông bão', category: 'storm' });
       expect(describeWmoWeather(999, true)).toEqual({ label: 'Có mây', category: 'partlyCloudy' });
       expect(describeWmoWeather(999, false)).toEqual({ label: 'Có mây', category: 'moon' });
+    });
+  });
+
+  describe('findActiveLyricIndex', () => {
+    const lines = [
+      { timeSec: 10.5, text: 'Line 1' },
+      { timeSec: 18.2, text: 'Line 2' },
+      { timeSec: 25.0, text: 'Line 3' },
+    ];
+
+    it('returns -1 during intro and binary-searches active vocal line accurately', () => {
+      expect(findActiveLyricIndex([], 12)).toBe(-1);
+      expect(findActiveLyricIndex(lines, 5.0)).toBe(-1);
+      expect(findActiveLyricIndex(lines, 10.5)).toBe(0);
+      expect(findActiveLyricIndex(lines, 18.0, 0)).toBe(0);
+      expect(findActiveLyricIndex(lines, 18.2)).toBe(1);
+      expect(findActiveLyricIndex(lines, 99.0)).toBe(2);
     });
   });
 });

@@ -9,10 +9,10 @@ use liquid_core::{
     BuiltinSceneId, CityResult, CityTarget, ConfigStore, DisplayInfo, DisplayRect,
     DisplaysChangedPayload, DockAction, DockActionPayload, DockAppsSnapshot, DockMode, EcoManager,
     InitialStatePayload, InteractiveRect, IslandAutoHideState, IslandMode, LayoutPreset,
-    MediaAction, MediaState, MediaStatus, PerformanceMode, PomodoroState, ProcessInfo, Size,
-    SystemControlAction, SystemStatusState, TaskbarConfig, TaskbarStyle, TelemetryState, ThemeMode,
-    ToastKind, ToastNotification, TrayIconActionPayload, TrayIconItem, WallpaperManager,
-    WeatherService, WeatherState, WidgetId, WidgetPositionPatch, WindowKind,
+    LyricsService, MediaAction, MediaState, MediaStatus, PerformanceMode, PomodoroState,
+    ProcessInfo, Size, SystemControlAction, SystemStatusState, TaskbarConfig, TaskbarStyle,
+    TelemetryState, ThemeMode, ToastKind, ToastNotification, TrayIconActionPayload, TrayIconItem,
+    WallpaperManager, WeatherService, WeatherState, WidgetId, WidgetPositionPatch, WindowKind,
     WorkspaceVisibilitySignals,
 };
 use liquid_desktop_win32::window_previews::{PreviewWindow, WindowPreviewCache};
@@ -382,6 +382,7 @@ pub struct AppState {
     pub eco: Mutex<EcoManager>,
     pub wallpaper: WallpaperManager,
     pub weather: Arc<WeatherService>,
+    pub lyrics: Arc<LyricsService>,
     pub pinner: Arc<WindowPinner>,
     pub telemetry: TelemetryService,
     pub audio: AudioService,
@@ -406,6 +407,7 @@ impl AppState {
         let initial_cfg = store.get_config().clone();
         let eco = EcoManager::new(initial_cfg.eco.clone());
         let weather = Arc::new(WeatherService::new());
+        let lyrics = Arc::new(LyricsService::new());
 
         let app_vis = app.clone();
         let pinner = Arc::new(WindowPinner::new(move |ev: WorkspaceVisibilityEvent| {
@@ -491,6 +493,7 @@ impl AppState {
             eco: Mutex::new(eco),
             wallpaper,
             weather,
+            lyrics,
             pinner,
             telemetry,
             audio,

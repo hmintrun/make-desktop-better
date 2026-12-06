@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod eco;
+pub mod lyrics;
 pub mod models;
 pub mod store;
 pub mod wallpaper;
@@ -10,6 +11,7 @@ pub use eco::{
     resolve_eco_state, EcoManager, EcoRuntimeSnapshot, EcoSignals, EcoTelemetryPolicy,
     ResolvedEcoState, WorkspaceVisibilitySignals,
 };
+pub use lyrics::{build_track_key, clean_track_metadata, parse_lrc, LyricsService};
 pub use models::*;
 pub use store::{
     clamp_position, compute_default_layout, create_default_config, create_default_countdowns,

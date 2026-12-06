@@ -43,6 +43,8 @@ import type {
   WorkspaceRuntimeState,
 } from '../../lib/types';
 import { formatBytesPerSec, formatTimeMmSs, interpolateMediaPosition } from '../../lib/formatters';
+import { useExactLyricIndex, useTrackLyrics } from '../../lib/lyrics';
+import { SyncedLyricsView } from '../widgets/SyncedLyricsView';
 import { resolveIslandVisibilityState } from '../../lib/layout-utils';
 import {
   resetPomodoro,
@@ -234,6 +236,7 @@ export const DynamicIsland = React.memo(function DynamicIsland({
   const [activeTab, setActiveTab] = useState<IslandTab>('music');
   const [pulse, setPulse] = useState<PulseEvent | null>(null);
   const [artMode, setArtMode] = useState<'card' | 'vinyl'>('card');
+  const [musicVisualMode, setMusicVisualMode] = useState<'lyrics' | 'wave'>('lyrics');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [seekFraction, setSeekFraction] = useState<number | null>(null);
   const [browserPeeked, setBrowserPeeked] = useState(false);
@@ -274,13 +277,36 @@ export const DynamicIsland = React.memo(function DynamicIsland({
   const hasTrack = Boolean(
     media && media.status !== 'Closed' && !(media.status === 'Stopped' && !media.title)
   );
+  const { payload: lyricsPayload, loading: lyricsLoading } = useTrackLyrics(
+    media,
+    hasTrack && !isHidden && musicVisualMode === 'lyrics',
+  );
+  const lyricsLines = lyricsPayload?.lines ?? [];
+  const hasLoadedLyrics = lyricsLines.length > 0;
+  const showExpandedLyrics =
+    musicVisualMode === 'lyrics' &&
+    (lyricsLoading || Boolean(lyricsPayload?.instrumental) || hasLoadedLyrics);
+  const compactLyricIdx = useExactLyricIndex(
+    media,
+    lyricsLines,
+    isHidden || isTucked || expanded || !isPlaying || musicVisualMode !== 'lyrics',
+  );
+  const compactLyricText =
+    isPlaying && musicVisualMode === 'lyrics' && compactLyricIdx >= 0
+      ? lyricsLines[compactLyricIdx]?.text ?? null
+      : null;
 
-  // Clock tick for compact idle state & media interpolation
+  // Clock tick for compact idle state & expanded media/lyrics interpolation
   useEffect(() => {
-    const intervalMs = expanded && activeTab === 'music' && isPlaying ? 500 : 5000;
+    const intervalMs =
+      expanded && activeTab === 'music' && isPlaying
+        ? showExpandedLyrics
+          ? 250
+          : 500
+        : 5000;
     const id = window.setInterval(() => setNowMs(Date.now()), intervalMs);
     return () => window.clearInterval(id);
-  }, [expanded, activeTab, isPlaying]);
+  }, [expanded, activeTab, isPlaying, showExpandedLyrics]);
 
   // Notify main process when expanded state changes so edge-peek watcher stays synchronized
   useEffect(() => {
@@ -593,7 +619,12 @@ export const DynamicIsland = React.memo(function DynamicIsland({
     islandMode === 'expanded'
       ? {
           width: 460,
-          height: activeTab === 'settings' ? 352 : 244,
+          height:
+            activeTab === 'settings'
+              ? 352
+              : activeTab === 'music' && showExpandedLyrics
+                ? 252
+                : 244,
           y: 6,
           opacity: 1,
           borderTopLeftRadius: 26,
@@ -614,7 +645,12 @@ export const DynamicIsland = React.memo(function DynamicIsland({
           }
         : islandMode === 'compact'
           ? {
-              width: isEcoUltraLight ? 248 : 232,
+              width:
+                isPlaying && (compactLyricText || (musicVisualMode === 'lyrics' && hasLoadedLyrics))
+                  ? 348
+                  : isEcoUltraLight
+                    ? 248
+                    : 232,
               height: 38,
               y: 6,
               opacity: 1,
@@ -833,9 +869,25 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                       </div>
                     )}
                   </div>
-                  <span className="flex-1 min-w-0 text-left text-[12px] font-semibold truncate">
-                    {media.title}
-                  </span>
+                  <div className="flex-1 min-w-0 overflow-hidden text-left">
+                    <AnimatePresence mode="popLayout" initial={false}>
+                      <motion.span
+                        key={compactLyricText ? `lyric-${compactLyricIdx}` : `title-${media.title}`}
+                        initial={
+                          !runtime?.frozen && !isEcoUltraLight ? { opacity: 0, y: 7 } : false
+                        }
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={
+                          !runtime?.frozen && !isEcoUltraLight ? { opacity: 0, y: -7 } : undefined
+                        }
+                        transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                        title={compactLyricText ?? media.title}
+                        className="block text-[12px] font-semibold tracking-tight truncate"
+                      >
+                        {compactLyricText ?? media.title}
+                      </motion.span>
+                    </AnimatePresence>
+                  </div>
                   {isEcoUltraLight && (
                     <span
                       title="Chế độ Siêu nhẹ (Eco)"
@@ -844,12 +896,26 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                       <Leaf className="w-2.5 h-2.5" />
                     </span>
                   )}
-                  <MiniAudioBars
-                    bands={audio && 'bands' in audio ? audio.bands : undefined}
-                    subscribeAudio={subscribeAudio}
-                    accentColor={ambientColor}
-                    isLight={isLight}
-                  />
+                  {musicVisualMode === 'lyrics' && (compactLyricText || hasLoadedLyrics) ? (
+                    <span
+                      aria-hidden="true"
+                      className={`w-2 h-2 rounded-full flex-shrink-0 ${
+                        !runtime?.frozen && !isEcoUltraLight ? 'animate-pulse' : ''
+                      }`}
+                      style={{
+                        backgroundColor: isLight
+                          ? `rgb(${Math.max(12, accentRgb.r - 15)}, ${Math.max(18, accentRgb.g - 15)}, ${Math.max(30, accentRgb.b - 10)})`
+                          : `rgb(${Math.min(255, accentRgb.r + 70)}, ${Math.min(255, accentRgb.g + 70)}, ${Math.min(255, accentRgb.b + 70)})`,
+                      }}
+                    />
+                  ) : (
+                    <MiniAudioBars
+                      bands={audio && 'bands' in audio ? audio.bands : undefined}
+                      subscribeAudio={subscribeAudio}
+                      accentColor={ambientColor}
+                      isLight={isLight}
+                    />
+                  )}
                 </>
               ) : pomodoro.running ? (
                 <>
@@ -1130,19 +1196,49 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                               {media?.album ? ` · ${media.album}` : ''}
                             </p>
                           </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setMusicVisualMode((prev) => (prev === 'lyrics' ? 'wave' : 'lyrics'))
+                            }
+                            className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold cursor-pointer flex-shrink-0 transition-colors ${pillBtn}`}
+                            title={
+                              musicVisualMode === 'lyrics'
+                                ? 'Chuyển sang sóng âm'
+                                : 'Chuyển sang lời bài hát'
+                            }
+                          >
+                            {musicVisualMode === 'lyrics' ? 'Lời nhạc' : 'Sóng âm'}
+                          </button>
                         </div>
 
-                        <AudioSpectrumCanvas
-                          bands={audio && 'bands' in audio ? audio.bands : undefined}
-                          subscribeAudio={subscribeAudio}
-                          isPlaying={Boolean(isPlaying)}
-                          frozen={Boolean(runtime?.frozen) || isEcoUltraLight}
-                          accentColor={ambientColor}
-                          theme={theme}
-                          height={34}
-                          barCount={16}
-                          mirror
-                        />
+                        {showExpandedLyrics ? (
+                          <SyncedLyricsView
+                            lines={lyricsLines}
+                            synced={Boolean(lyricsPayload?.synced)}
+                            instrumental={Boolean(lyricsPayload?.instrumental)}
+                            loading={lyricsLoading}
+                            positionSec={displayPosSec}
+                            isPlaying={Boolean(isPlaying)}
+                            animate={!runtime?.frozen && !isEcoUltraLight}
+                            accentColor={ambientColor}
+                            theme={theme}
+                            height={40}
+                            onSeek={(sec) => onMediaAction('seek', Number(sec.toFixed(2)))}
+                          />
+                        ) : (
+                          <AudioSpectrumCanvas
+                            bands={audio && 'bands' in audio ? audio.bands : undefined}
+                            subscribeAudio={subscribeAudio}
+                            isPlaying={Boolean(isPlaying)}
+                            frozen={Boolean(runtime?.frozen) || isEcoUltraLight}
+                            accentColor={ambientColor}
+                            theme={theme}
+                            height={34}
+                            barCount={16}
+                            mirror
+                          />
+                        )}
 
                         {/* Seek bar */}
                         <div className="flex items-center gap-2">

@@ -249,6 +249,7 @@ fn main() {
             commands::search_city,
             commands::select_city,
             commands::refresh_weather,
+            commands::get_lyrics,
             commands::media_action,
             commands::set_volume,
             commands::request_processes,

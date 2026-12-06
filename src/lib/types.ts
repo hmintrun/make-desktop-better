@@ -187,6 +187,25 @@ export interface MediaState {
   updatedAt: number;
 }
 
+export interface LyricLine {
+  timeSec: number;
+  text: string;
+}
+
+export interface LyricsQuery {
+  title: string;
+  artist?: string;
+  album?: string;
+  durationSec?: number;
+}
+
+export interface LyricsPayload {
+  trackKey: string;
+  synced: boolean;
+  instrumental: boolean;
+  lines: LyricLine[];
+}
+
 export interface TelemetryState {
   cpuName: string;
   cpuCores: number;
@@ -398,6 +417,7 @@ export interface LiquidAPI {
   searchCity(query: string): Promise<CityResult[]>;
   selectCity(city: { name: string; country: string; lat: number; lon: number }): Promise<void>;
   refreshWeather(): Promise<void>;
+  getLyrics?: (query: LyricsQuery) => Promise<LyricsPayload>;
   updatePomodoro(state: PomodoroState): void;
   openSpotify(): void;
   openExternal(url: string): void;
