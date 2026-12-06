@@ -947,9 +947,10 @@ fn resolve_set_window_composition_attribute() -> Option<SetWindowCompositionAttr
                 module,
                 PCSTR(c"SetWindowCompositionAttribute".as_ptr().cast()),
             )?;
-            Some(std::mem::transmute::<_, SetWindowCompositionAttributeFn>(
-                proc,
-            ))
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                SetWindowCompositionAttributeFn,
+            >(proc))
         }
     })
 }

@@ -281,7 +281,10 @@ export const TelemetryWidget = React.memo(function TelemetryWidget({
   const sparkMax = Math.round(Math.max(...sparkValues));
   const sparkPaths = useMemo(() => buildSmoothSparkPaths(sparkValues, 316, 40, 4), [sparkValues]);
 
-  const batteryPct = Math.min(100, Math.max(0, telemetry?.batteryPercent ?? 100));
+  const batteryPct =
+    telemetry && telemetry.batteryPercent < 0
+      ? 100
+      : Math.min(100, Math.max(0, telemetry?.batteryPercent ?? 100));
   const isCharging = Boolean(telemetry?.batteryCharging || telemetry?.batteryAcOnline);
 
   return (

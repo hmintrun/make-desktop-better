@@ -755,6 +755,9 @@ impl AppState {
             dock_peeked,
         );
 
+        self.pinner.set_enabled(studio_enabled);
+        self.smtc.set_paused(!studio_enabled || fullscreen_active);
+
         if desktop_woke || island_woke {
             self.push_wake_catch_up(desktop_woke, island_woke);
         }
@@ -2831,6 +2834,10 @@ impl AppState {
     pub fn shutdown(&self) {
         if self.quitting.swap(true, Ordering::AcqRel) {
             return;
+        }
+        {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.flush_pomodoro();
         }
         self.hit_test.shutdown();
         self.telemetry.shutdown();

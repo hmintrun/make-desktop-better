@@ -162,7 +162,9 @@ fn capture_window_preview(hwnd: &str, expected_pid: u32) -> Option<String> {
     }
     drop(dib);
     if thumbnail
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .all(|pixel| pixel[..3] == [0, 0, 0])
     {
         return None;

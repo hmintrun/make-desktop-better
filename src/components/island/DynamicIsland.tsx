@@ -466,17 +466,19 @@ export const DynamicIsland = React.memo(function DynamicIsland({
   useEffect(() => {
     if (!telemetry) return;
 
-    const acConnected = Boolean(telemetry.batteryAcOnline || telemetry.batteryCharging);
-    if (prevAcRef.current === null) {
-      prevAcRef.current = acConnected;
-    } else if (acConnected !== prevAcRef.current) {
-      prevAcRef.current = acConnected;
-      triggerPulse({
-        kind: 'power',
-        title: acConnected ? 'Đã cắm nguồn sạc' : 'Đang sử dụng pin',
-        subtitle: `${Math.round(telemetry.batteryPercent)}% pin`,
-        tab: 'system',
-      });
+    if (telemetry.batteryPercent >= 0) {
+      const acConnected = Boolean(telemetry.batteryAcOnline || telemetry.batteryCharging);
+      if (prevAcRef.current === null) {
+        prevAcRef.current = acConnected;
+      } else if (acConnected !== prevAcRef.current) {
+        prevAcRef.current = acConnected;
+        triggerPulse({
+          kind: 'power',
+          title: acConnected ? 'Đã cắm nguồn sạc' : 'Đang sử dụng pin',
+          subtitle: `${Math.round(telemetry.batteryPercent)}% pin`,
+          tab: 'system',
+        });
+      }
     }
 
     const isSpiking = telemetry.cpuPercent > 85 || telemetry.gpuPercent > 85;
@@ -913,7 +915,9 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                     ) : (
                       <Battery className="w-3.5 h-3.5 opacity-80" />
                     )}
-                    {Math.round(telemetry?.batteryPercent ?? 100)}%
+                    {telemetry && telemetry.batteryPercent < 0
+                      ? 'AC'
+                      : `${Math.round(telemetry?.batteryPercent ?? 100)}%`}
                   </span>
                 </>
               )}
@@ -1429,7 +1433,11 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                         ) : (
                           <Battery className="w-3.5 h-3.5 opacity-80" />
                         )}
-                        <span>{Math.round(telemetry?.batteryPercent ?? 100)}%</span>
+                        <span>
+                          {telemetry && telemetry.batteryPercent < 0
+                            ? 'AC'
+                            : `${Math.round(telemetry?.batteryPercent ?? 100)}%`}
+                        </span>
                       </div>
                     </div>
 

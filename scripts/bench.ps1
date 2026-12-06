@@ -86,7 +86,8 @@ try {
         $maxPrivateBytes = [int64]0
 
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $proc = Start-Process -FilePath $rustExe -ArgumentList @('--bench-once', '--bench-out', $tempBenchFile) -NoNewWindow -RedirectStandardOutput 'NUL' -PassThru
+        $proc = Start-Process -FilePath $rustExe -ArgumentList @('--bench-once', '--bench-out', $tempBenchFile) -PassThru
+        $null = $proc.Handle
 
         while (-not $proc.HasExited) {
             try {

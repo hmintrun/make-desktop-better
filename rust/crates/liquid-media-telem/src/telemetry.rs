@@ -1067,8 +1067,8 @@ fn process_name_slice<'a>(bytes: &'a [u8], name: &UNICODE_STRING) -> Option<&'a 
     let length = usize::from(name.Length);
     let offset = address.checked_sub(bytes.as_ptr() as usize)?;
     let end = offset.checked_add(length)?;
-    if address % size_of::<u16>() != 0
-        || length % size_of::<u16>() != 0
+    if !address.is_multiple_of(size_of::<u16>())
+        || !length.is_multiple_of(size_of::<u16>())
         || name.Length > name.MaximumLength
     {
         return None;

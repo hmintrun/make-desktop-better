@@ -888,14 +888,16 @@ unsafe extern "system" fn tray_proxy_wnd_proc(
         };
 
         // For `Shell_NotifyIconGetRect` (`dwData == 3`), return our anchor rect if Explorer's taskbar is hidden.
-        if dw_data == 3 && (!forwarded_ok || forwarded_result == 0) {
-            if !cds.lpData.is_null() && cds.cbData >= 40 {
-                // SAFETY: `cds.lpData` is valid for at least 40 bytes.
-                let bytes = unsafe { std::slice::from_raw_parts(cds.lpData.cast::<u8>(), 40) };
-                if let Some((sub, _, _, _)) = parse_notify_icon_rect_data(bytes) {
-                    if let Some(packed) = resolve_fallback_icon_rect_word(shared, sub) {
-                        return LRESULT(packed);
-                    }
+        if dw_data == 3
+            && (!forwarded_ok || forwarded_result == 0)
+            && !cds.lpData.is_null()
+            && cds.cbData >= 40
+        {
+            // SAFETY: `cds.lpData` is valid for at least 40 bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(cds.lpData.cast::<u8>(), 40) };
+            if let Some((sub, _, _, _)) = parse_notify_icon_rect_data(bytes) {
+                if let Some(packed) = resolve_fallback_icon_rect_word(shared, sub) {
+                    return LRESULT(packed);
                 }
             }
         }
@@ -1518,8 +1520,7 @@ fn dispatch_native_tray_click(
 
     let post_event = |event_code: u32| {
         let (wparam, lparam) = if u_version >= NOTIFYICON_VERSION_4 {
-            let wp =
-                ((pt.x as i16 as u16 as usize) | ((pt.y as i16 as u16 as usize) << 16)) as usize;
+            let wp = (pt.x as i16 as u16 as usize) | ((pt.y as i16 as u16 as usize) << 16);
             let lp = ((event_code as u16 as usize) | ((u_id as u16 as usize) << 16)) as isize;
             (WPARAM(wp), LPARAM(lp))
         } else {
@@ -1696,8 +1697,8 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
 
 fn decode_utf16_le_null(bytes: &[u8]) -> String {
     let mut units = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
-        let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+    for &chunk in bytes.as_chunks::<2>().0 {
+        let u = u16::from_le_bytes(chunk);
         if u == 0 {
             break;
         }

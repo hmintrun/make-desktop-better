@@ -774,7 +774,10 @@ export const LiquidGlassDock = React.memo(function LiquidGlassDock({
   const volumeLevel = Math.min(1, Math.max(0, audio?.volume ?? 0.68));
   const isMuted = Boolean(audio?.muted);
   const volumePct = isMuted ? 0 : Math.round(volumeLevel * 100);
-  const batteryPct = telemetry ? Math.round(Math.min(100, Math.max(0, telemetry.batteryPercent))) : null;
+  const batteryPct =
+    telemetry && telemetry.batteryPercent >= 0
+      ? Math.round(Math.min(100, telemetry.batteryPercent))
+      : null;
   const isBatteryCharging = Boolean(telemetry?.batteryCharging);
   const networkStatus = effectiveSystemStatus.wifiEnabled && effectiveSystemStatus.wifiConnected
     ? 'wifi'
