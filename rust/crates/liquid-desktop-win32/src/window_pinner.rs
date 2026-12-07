@@ -462,7 +462,8 @@ impl WindowPinner {
         }
     }
 
-    /// Toggles `WS_EX_NOACTIVATE` for WebView2 overlay windows, focusing or blurring cleanly.
+    /// Toggles `WS_EX_NOACTIVATE` for WebView2 overlay windows asynchronously so DWM / WebView2
+    /// DirectComposition never stalls mid-animation.
     pub fn set_focusable(&self, hwnd_raw: isize, focusable: bool, top_most: bool) {
         let Some(hwnd) = valid_hwnd(hwnd_raw) else {
             return;
@@ -478,38 +479,27 @@ impl WindowPinner {
                 ex_style | (WS_EX_NOACTIVATE.0 as isize)
             };
 
-            if desired != ex_style {
-                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+            if desired == ex_style {
+                if focusable {
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                return;
             }
 
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+
             let z_order = if top_most { HWND_TOPMOST } else { HWND_BOTTOM };
+            let _ = SetWindowPos(
+                hwnd,
+                z_order,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS,
+            );
             if focusable {
-                let _ = SetWindowPos(
-                    hwnd,
-                    z_order,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
-                );
                 let _ = SetForegroundWindow(hwnd);
-            } else {
-                let _ = SetWindowPos(
-                    hwnd,
-                    z_order,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
-                if GetForegroundWindow() == hwnd {
-                    let shell = find_desktop_owner_hwnd();
-                    if !shell.0.is_null() && shell != hwnd {
-                        let _ = SetForegroundWindow(shell);
-                    }
-                }
             }
         }
     }

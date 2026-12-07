@@ -456,10 +456,44 @@ export function IslandView() {
     }
   }, []);
 
+  const islandFocusableActiveRef = useRef(false);
+  const releaseFocusableTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (releaseFocusableTimerRef.current !== null) {
+        window.clearTimeout(releaseFocusableTimerRef.current);
+      }
+    };
+  }, []);
+
+  const activateIslandTextFocus = useCallback(() => {
+    if (releaseFocusableTimerRef.current !== null) {
+      window.clearTimeout(releaseFocusableTimerRef.current);
+      releaseFocusableTimerRef.current = null;
+    }
+    if (!islandFocusableActiveRef.current) {
+      islandFocusableActiveRef.current = true;
+      window.liquidAPI?.setFocusable?.('island', true);
+    }
+  }, []);
+
   const handleExpandedChange = useCallback((expanded: boolean) => {
     setIslandExpanded(expanded);
     window.liquidAPI?.setIslandExpanded?.(expanded);
-    window.liquidAPI?.setFocusable?.('island', expanded);
+    if (releaseFocusableTimerRef.current !== null) {
+      window.clearTimeout(releaseFocusableTimerRef.current);
+      releaseFocusableTimerRef.current = null;
+    }
+    if (!expanded && islandFocusableActiveRef.current) {
+      // Defer WS_EX_NOACTIVATE restoration until after the 450ms collapse spring finishes
+      // so DWM never stalls DirectComposition frames during the closing morph.
+      releaseFocusableTimerRef.current = window.setTimeout(() => {
+        releaseFocusableTimerRef.current = null;
+        islandFocusableActiveRef.current = false;
+        window.liquidAPI?.setFocusable?.('island', false);
+      }, 500);
+    }
   }, []);
 
   const handleMediaAction = useCallback(
@@ -870,6 +904,15 @@ export function IslandView() {
   return (
     <div
       ref={islandRootRef}
+      onPointerDownCapture={(e) => {
+        const target = e.target;
+        if (
+          target instanceof HTMLElement &&
+          target.closest('input, textarea, [contenteditable="true"]')
+        ) {
+          activateIslandTextFocus();
+        }
+      }}
       className="w-full h-full overflow-hidden"
       style={{ background: 'transparent' }}
     >

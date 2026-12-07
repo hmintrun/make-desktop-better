@@ -133,31 +133,53 @@ const PHASE_LABELS: Record<PomodoroPhase, string> = {
   longBreak: 'Nghỉ dài',
 };
 
-const SHELL_SPRING = {
+// Apple iOS 18 / macOS Dynamic Island spring curves (response ~0.48s, dampingFraction ~0.76)
+const EXPAND_SHELL_SPRING = {
   type: 'spring' as const,
-  stiffness: 350,
-  damping: 25,
-  mass: 0.78,
+  stiffness: 182,
+  damping: 20.5,
+  mass: 0.96,
+};
+
+const COLLAPSE_SHELL_SPRING = {
+  type: 'spring' as const,
+  stiffness: 215,
+  damping: 23.5,
+  mass: 0.92,
+};
+
+const PILL_MORPH_SPRING = {
+  type: 'spring' as const,
+  stiffness: 235,
+  damping: 22.5,
+  mass: 0.88,
+};
+
+const WATERFALL_LAYER_SPRING = {
+  type: 'spring' as const,
+  stiffness: 240,
+  damping: 22,
+  mass: 0.85,
 };
 
 const CONTINUUM_STAGE_SPRING = {
   type: 'spring' as const,
-  stiffness: 365,
-  damping: 27,
-  mass: 0.76,
+  stiffness: 245,
+  damping: 23,
+  mass: 0.84,
 };
 
 const LYRIC_MORPH_SPRING = {
   type: 'spring' as const,
-  stiffness: 360,
-  damping: 27,
-  mass: 0.78,
+  stiffness: 320,
+  damping: 26,
+  mass: 0.8,
 };
 
 const SPRING = {
   type: 'spring' as const,
-  stiffness: 440,
-  damping: 34,
+  stiffness: 380,
+  damping: 30,
   mass: 0.8,
 };
 
@@ -669,6 +691,8 @@ export const DynamicIsland = React.memo(function DynamicIsland({
   const [pillHovered, setPillHovered] = useState(false);
   const [pillPressed, setPillPressed] = useState(false);
   const [measuredLyricPx, setMeasuredLyricPx] = useState<number | null>(null);
+  const [expandShimmerGen, setExpandShimmerGen] = useState(0);
+  const wasExpandedRef = useRef(false);
 
   const isElectron = typeof window !== 'undefined' && Boolean(window.liquidAPI);
   const pointerInsideRef = useRef(false);
@@ -1141,28 +1165,30 @@ export const DynamicIsland = React.memo(function DynamicIsland({
 
     if (prev.mode !== islandMode) {
       if (islandMode === 'expanded') {
+        wasExpandedRef.current = true;
+        setExpandShimmerGen((n) => n + 1);
         void liquidDeformControls.start({
-          scaleX: [0.94, 1.026, 1],
-          scaleY: [0.91, 1.02, 1],
-          transition: { duration: 0.42, ease: [0.22, 1, 0.36, 1] },
+          scaleX: [0.92, 1.032, 1],
+          scaleY: [0.88, 1.024, 1],
+          transition: { duration: 0.52, ease: [0.22, 1, 0.36, 1] },
         });
       } else if (prev.mode === 'expanded' && islandMode === 'compact') {
         void liquidDeformControls.start({
-          scaleX: [1.05, 0.972, 1],
-          scaleY: [1.04, 0.968, 1],
-          transition: { duration: 0.38, ease: [0.22, 1, 0.36, 1] },
+          scaleX: [1.04, 0.968, 1],
+          scaleY: [1.03, 0.962, 1],
+          transition: { duration: 0.44, ease: [0.22, 1, 0.36, 1] },
         });
       } else if (prev.mode === 'tucked' && (islandMode === 'compact' || islandMode === 'pulse')) {
         void liquidDeformControls.start({
           scaleX: [0.88, 1.035, 1],
           scaleY: [0.76, 1.045, 1],
-          transition: { duration: 0.4, ease: [0.22, 1, 0.36, 1] },
+          transition: { duration: 0.44, ease: [0.22, 1, 0.36, 1] },
         });
       } else if (islandMode === 'pulse') {
         void liquidDeformControls.start({
           scaleX: [0.96, 1.032, 1],
           scaleY: [1.03, 0.975, 1],
-          transition: { duration: 0.36, ease: [0.22, 1, 0.36, 1] },
+          transition: { duration: 0.4, ease: [0.22, 1, 0.36, 1] },
         });
       }
       return;
@@ -1215,10 +1241,10 @@ export const DynamicIsland = React.memo(function DynamicIsland({
           scaleX: 1,
           scaleY: 1,
           opacity: 1,
-          borderTopLeftRadius: 26,
-          borderTopRightRadius: 26,
-          borderBottomLeftRadius: 26,
-          borderBottomRightRadius: 26,
+          borderTopLeftRadius: 30,
+          borderTopRightRadius: 30,
+          borderBottomLeftRadius: 30,
+          borderBottomRightRadius: 30,
         }
       : islandMode === 'pulse'
         ? {
@@ -1324,7 +1350,21 @@ export const DynamicIsland = React.memo(function DynamicIsland({
 
   const isNonInteractive = islandMode === 'hidden' || (islandMode === 'tucked' && isElectron);
 
-  const sharedArtworkLayoutId = !disableIslandMotion ? 'island-shared-artwork' : undefined;
+  const activeShellSpring =
+    islandMode === 'expanded'
+      ? EXPAND_SHELL_SPRING
+      : wasExpandedRef.current
+        ? COLLAPSE_SHELL_SPRING
+        : PILL_MORPH_SPRING;
+
+  const expandedTabAuraRgb =
+    activeTab === 'music'
+      ? accentRgb
+      : activeTab === 'system'
+        ? { r: 56, g: 189, b: 248 }
+        : activeTab === 'focus'
+          ? { r: 245, g: 158, b: 11 }
+          : { r: 129, g: 140, b: 248 };
 
   return (
     <MotionConfig reducedMotion={disableIslandMotion ? 'always' : 'never'}>
@@ -1359,12 +1399,16 @@ export const DynamicIsland = React.memo(function DynamicIsland({
             data-target-height={targetDims.height}
             initial={false}
             animate={targetDims}
-            transition={disableIslandMotion ? { duration: 0 } : SHELL_SPRING}
+            transition={disableIslandMotion ? { duration: 0 } : activeShellSpring}
             style={{
               ...(islandMode === 'tucked' ? tuckedSurfaceStyle : glassSurfaceStyle),
               transformOrigin: 'top center',
+              willChange: 'width, height, transform, border-radius',
             }}
             onAnimationComplete={() => {
+              if (islandMode !== 'expanded') {
+                wasExpandedRef.current = false;
+              }
               if (!expanded && !pointerInsideRef.current && !draggingRef.current) {
                 syncInteractive(false);
               }
@@ -1419,14 +1463,46 @@ export const DynamicIsland = React.memo(function DynamicIsland({
             {/* Top Apple Liquid Glass Fresnel rim highlight */}
             {islandMode !== 'tucked' && islandMode !== 'hidden' && (
               <div
-                className="absolute inset-x-0 top-0 h-[18px] pointer-events-none rounded-t-[inherit] transition-opacity duration-200"
+                className="absolute inset-x-0 top-0 h-[20px] pointer-events-none rounded-t-[inherit] transition-opacity duration-200"
                 style={{
-                  opacity: pillHovered && isPillState ? 1 : 0.85,
+                  opacity: pillHovered && isPillState ? 1 : 0.88,
                   background: isLight
-                    ? 'linear-gradient(180deg, rgba(255,255,255,0.78) 0%, rgba(255,255,255,0) 100%)'
-                    : 'linear-gradient(180deg, rgba(255,255,255,0.28) 0%, rgba(255,255,255,0) 100%)',
+                    ? 'linear-gradient(180deg, rgba(255,255,255,0.82) 0%, rgba(255,255,255,0) 100%)'
+                    : 'linear-gradient(180deg, rgba(255,255,255,0.30) 0%, rgba(255,255,255,0) 100%)',
                 }}
               />
+            )}
+
+            {/* Ambient radial color aura + Liquid Crystal diagonal specular sweep on expand */}
+            {islandMode === 'expanded' && !disableIslandMotion && (
+              <>
+                <motion.div
+                  key={`aura-${activeTab}`}
+                  aria-hidden="true"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  transition={{ duration: 0.42, ease: 'easeOut' }}
+                  className="absolute inset-0 pointer-events-none rounded-[inherit]"
+                  style={{
+                    background: `radial-gradient(65% 75% at 16% 18%, ${rgba(expandedTabAuraRgb, isLight ? 0.16 : 0.24)} 0%, transparent 72%), radial-gradient(60% 70% at 88% 86%, ${rgba(expandedTabAuraRgb, isLight ? 0.10 : 0.16)} 0%, transparent 74%)`,
+                  }}
+                />
+                {expandShimmerGen > 0 && (
+                  <motion.div
+                    key={`shimmer-${expandShimmerGen}`}
+                    aria-hidden="true"
+                    initial={{ x: '-115%', opacity: 0.95 }}
+                    animate={{ x: '130%', opacity: 0 }}
+                    transition={{ duration: 0.68, ease: [0.22, 1, 0.36, 1] }}
+                    className="absolute inset-0 pointer-events-none"
+                    style={{
+                      background: isLight
+                        ? 'linear-gradient(112deg, transparent 22%, rgba(255,255,255,0.65) 48%, rgba(255,255,255,0.12) 56%, transparent 76%)'
+                        : 'linear-gradient(112deg, transparent 22%, rgba(255,255,255,0.20) 48%, rgba(255,255,255,0.04) 56%, transparent 76%)',
+                    }}
+                  />
+                )}
+              </>
             )}
 
             <AnimatePresence initial={false} mode="popLayout">
@@ -1471,7 +1547,7 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                   initial={
                     disableIslandMotion
                       ? false
-                      : { opacity: 0, scale: 0.86, y: -8, filter: 'blur(7px)' }
+                      : { opacity: 0, scale: 0.88, y: 6, filter: 'blur(6px)' }
                   }
                   animate={{
                     opacity: 1,
@@ -1479,27 +1555,30 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                     y: 0,
                     filter: 'blur(0px)',
                     pointerEvents: 'auto' as const,
-                    transition: disableIslandMotion ? { duration: 0 } : CONTINUUM_STAGE_SPRING,
+                    transition: disableIslandMotion
+                      ? { duration: 0 }
+                      : {
+                          ...CONTINUUM_STAGE_SPRING,
+                          delay: wasExpandedRef.current ? 0.065 : 0,
+                        },
                   }}
                   exit={
                     disableIslandMotion
                       ? { opacity: 0, pointerEvents: 'none' as const, transition: { duration: 0 } }
                       : {
                           opacity: 0,
-                          scale: 0.88,
-                          y: 6,
-                          filter: 'blur(7px)',
+                          scale: 1.05,
+                          y: 4,
+                          filter: 'blur(6px)',
                           pointerEvents: 'none' as const,
-                          transition: { duration: 0.18, ease: [0.32, 0.72, 0, 1] },
+                          transition: { duration: 0.16, ease: [0.32, 0.72, 0, 1] },
                         }
                   }
                   className="absolute inset-x-0 top-0 h-full px-3 flex items-center justify-between gap-2 cursor-pointer focus:outline-none z-10"
                 >
                   {isPlaying && media?.title ? (
                     <>
-                      <motion.div
-                        layoutId={sharedArtworkLayoutId}
-                        transition={SHELL_SPRING}
+                      <div
                         className="relative w-6 h-6 rounded-full flex-shrink-0"
                         style={{
                           boxShadow: !disableIslandMotion
@@ -1520,7 +1599,7 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                             </div>
                           )}
                         </div>
-                      </motion.div>
+                      </div>
                       <CompactIslandLyricTicker
                         media={media}
                         lines={lyricsLines}
@@ -1662,17 +1741,13 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
                     {pulse.kind === 'track' && media?.thumbnailBase64 ? (
-                      <motion.div
-                        layoutId={sharedArtworkLayoutId}
-                        transition={SHELL_SPRING}
-                        className="w-7 h-7 rounded-full overflow-hidden border border-white/30 shadow-sm flex-shrink-0"
-                      >
+                      <div className="w-7 h-7 rounded-full overflow-hidden border border-white/30 shadow-sm flex-shrink-0">
                         <img
                           src={media.thumbnailBase64}
                           alt={pulse.title}
                           className="w-full h-full object-cover"
                         />
-                      </motion.div>
+                      </div>
                     ) : (
                       <div
                         className={`w-7 h-7 rounded-full flex items-center justify-center flex-shrink-0 ${
@@ -1716,14 +1791,14 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                 </motion.button>
               )}
 
-              {/* STATE 3: EXPANDED ISLAND (centered fixed 460px width so text never squishes while collapsing) */}
+              {/* STATE 3: EXPANDED ISLAND (centered fixed 460px width with 4-stage Apple Waterfall Reveal) */}
               {islandMode === 'expanded' && (
                 <motion.div
                   key="expanded"
                   initial={
                     disableIslandMotion
                       ? false
-                      : { opacity: 0, scale: 0.84, y: -14, x: '-50%', filter: 'blur(9px)' }
+                      : { opacity: 0, scale: 0.76, y: -18, x: '-50%', filter: 'blur(10px)' }
                   }
                   animate={{
                     opacity: 1,
@@ -1732,7 +1807,9 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                     x: '-50%',
                     filter: 'blur(0px)',
                     pointerEvents: 'auto' as const,
-                    transition: disableIslandMotion ? { duration: 0 } : CONTINUUM_STAGE_SPRING,
+                    transition: disableIslandMotion
+                      ? { duration: 0 }
+                      : { ...EXPAND_SHELL_SPRING, delay: 0.02 },
                   }}
                   exit={
                     disableIslandMotion
@@ -1744,210 +1821,282 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                         }
                       : {
                           opacity: 0,
-                          scale: 0.78,
-                          y: -20,
+                          scale: 0.82,
+                          y: -22,
                           x: '-50%',
                           filter: 'blur(8px)',
                           pointerEvents: 'none' as const,
-                          transition: { duration: 0.2, ease: [0.32, 0.72, 0, 1] },
+                          transition: { duration: 0.21, ease: [0.32, 0, 0.2, 1] },
                         }
                   }
-                  style={{ left: '50%' }}
+                  style={{ left: '50%', transformOrigin: 'top center' }}
                   className="absolute top-0 w-[460px] flex flex-col z-10"
                 >
-              {/* Top Glass Tab Bar */}
-              <div className="px-3 pt-2.5 pb-1.5 flex items-center justify-between gap-2">
-                <div
-                  role="tablist"
-                  aria-label="Chế độ Dynamic Island"
-                  className={`flex items-center gap-1 p-0.5 rounded-full border ${
-                    isLight ? 'bg-white/40 border-white/70' : 'bg-white/6 border-white/14'
-                  }`}
-                >
-                  {tabs.map((tab) => {
-                    const active = activeTab === tab.id;
-                    return (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={active}
-                        onClick={() => setActiveTab(tab.id)}
-                        className={`relative px-2.5 py-1 rounded-full text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
-                          active
-                            ? isLight
-                              ? 'text-[#0F172A]'
-                              : 'text-white'
-                            : textSecondary
-                        }`}
-                      >
-                        {active && (
-                          <motion.span
-                            layoutId="island-tab-indicator"
-                            transition={SPRING}
-                            className={`absolute inset-0 rounded-full -z-10 ${
-                              isLight
-                                ? 'bg-white/90 shadow-sm'
-                                : 'bg-white/20 border border-white/25'
-                            }`}
-                          />
-                        )}
-                        {tab.icon}
-                        <span>{tab.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="flex items-center gap-1.5 flex-shrink-0">
-                  {isEcoUltraLight && (
-                    <button
-                      type="button"
-                      title="Chế độ Siêu nhẹ (Eco) đang bật"
-                      onClick={() => setActiveTab('settings')}
-                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[10px] font-semibold cursor-pointer transition-colors ${
-                        isLight
-                          ? 'bg-emerald-500/14 border-emerald-600/28 text-emerald-800'
-                          : 'bg-emerald-500/18 border-emerald-400/30 text-emerald-300'
+                  {/* Waterfall Layer 1: Top Glass Tab Bar */}
+                  <motion.div
+                    initial={disableIslandMotion ? false : { opacity: 0, y: -8, scale: 0.96 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    transition={
+                      disableIslandMotion
+                        ? { duration: 0 }
+                        : { ...WATERFALL_LAYER_SPRING, delay: 0.025 }
+                    }
+                    className="px-3 pt-2.5 pb-1.5 flex items-center justify-between gap-2"
+                  >
+                    <div
+                      role="tablist"
+                      aria-label="Chế độ Dynamic Island"
+                      className={`flex items-center gap-1 p-0.5 rounded-full border ${
+                        isLight ? 'bg-white/40 border-white/70' : 'bg-white/6 border-white/14'
                       }`}
                     >
-                      <Leaf className="w-2.5 h-2.5" />
-                      <span>Eco</span>
-                    </button>
-                  )}
-
-                  <button
-                    type="button"
-                    aria-label="Thu gọn Dynamic Island"
-                    onClick={collapseIsland}
-                    className={`w-6 h-6 rounded-full border flex items-center justify-center cursor-pointer transition-colors ${pillBtn}`}
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-
-              {/* Tab Body */}
-              <div className="px-3.5 pb-3 pt-0.5 relative">
-                <AnimatePresence mode="popLayout" initial={false}>
-                  <motion.div
-                    key={activeTab}
-                    initial={
-                      disableIslandMotion
-                        ? false
-                        : { opacity: 0, y: 7, scale: 0.975, filter: 'blur(5px)' }
-                    }
-                    animate={{ opacity: 1, y: 0, scale: 1, filter: 'blur(0px)' }}
-                    exit={
-                      disableIslandMotion
-                        ? { opacity: 0, transition: { duration: 0 } }
-                        : {
-                            opacity: 0,
-                            y: -7,
-                            scale: 0.975,
-                            filter: 'blur(5px)',
-                            transition: { duration: 0.14, ease: [0.32, 0.72, 0, 1] },
-                          }
-                    }
-                    transition={disableIslandMotion ? { duration: 0 } : CONTINUUM_STAGE_SPRING}
-                  >
-                    {/* TAB 1: MUSIC */}
-                    {activeTab === 'music' && (
-                      <div className="flex flex-col gap-2">
-                        {!hasTrack ? (
-                          <div className="h-[174px] flex flex-col items-center justify-center text-center gap-2">
-                            <Music2 className="w-7 h-7 opacity-60" />
-                            <p className={`text-[12.5px] font-semibold ${textSecondary}`}>
-                              Spotify hiện chưa phát nhạc
-                            </p>
-                            <button
-                              type="button"
-                              onClick={() => window.liquidAPI?.openSpotify?.()}
-                              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-[11.5px] font-semibold cursor-pointer ${pillBtn}`}
-                            >
-                              <ExternalLink className="w-3.5 h-3.5" />
-                              <span>Mở Spotify</span>
-                            </button>
-                          </div>
-                        ) : (
-                          <>
-                            <div className="flex items-center gap-3 min-w-0">
-                              <motion.div
-                                layoutId={sharedArtworkLayoutId}
-                                transition={SHELL_SPRING}
-                                className="flex-shrink-0"
-                              >
-                                <AlbumArtwork
-                                  thumbnailBase64={media?.thumbnailBase64 ?? null}
-                                  title={media?.title ?? 'Spotify'}
-                                  isPlaying={Boolean(isPlaying)}
-                                  animateSpin={Boolean(isPlaying) && !disableIslandMotion}
-                                  mode={artMode}
-                                  onToggleMode={() => setArtMode((m) => (m === 'card' ? 'vinyl' : 'card'))}
-                                  size={50}
-                                  accentRgb={accentRgb}
-                                  theme={theme}
-                                />
-                              </motion.div>
-                              <div className="flex-1 min-w-0">
-                                <MarqueeTitle
-                                  text={media?.title || 'Không rõ bài hát'}
-                                  active={Boolean(isPlaying) && !disableIslandMotion}
-                                  className="text-[13.5px] font-semibold leading-tight"
-                                />
-                                <p className={`text-[11.5px] truncate ${textSecondary}`}>
-                                  {media?.artist || 'Nghệ sĩ chưa rõ'}
-                                  {media?.album ? ` · ${media.album}` : ''}
-                                </p>
-                              </div>
-                              <motion.button
-                                type="button"
-                                whileHover={!disableIslandMotion ? { scale: 1.05, y: -0.5 } : undefined}
-                                whileTap={!disableIslandMotion ? { scale: 0.93 } : undefined}
-                                transition={{ type: 'spring', stiffness: 460, damping: 26, mass: 0.6 }}
-                                onClick={() =>
-                                  setMusicVisualMode((prev) => (prev === 'lyrics' ? 'wave' : 'lyrics'))
-                                }
-                                className={`px-2.5 py-0.5 rounded-full border text-[10px] font-semibold cursor-pointer flex-shrink-0 transition-colors ${pillBtn}`}
-                                title={
-                                  musicVisualMode === 'lyrics'
-                                    ? 'Chuyển sang sóng âm'
-                                    : 'Chuyển sang lời bài hát'
-                                }
-                              >
-                                {musicVisualMode === 'lyrics' ? 'Lời nhạc' : 'Sóng âm'}
-                              </motion.button>
-                            </div>
-
-                            {showExpandedLyrics ? (
-                              <SyncedLyricsView
-                                media={media}
-                                variant="island"
-                                lines={lyricsLines}
-                                synced={Boolean(lyricsPayload?.synced)}
-                                instrumental={Boolean(lyricsPayload?.instrumental)}
-                                loading={lyricsLoading}
-                                positionSec={displayPosSec}
-                                isPlaying={Boolean(isPlaying)}
-                                animate={!disableIslandMotion}
-                                accentColor={ambientColor}
-                                theme={theme}
-                                height={50}
-                                onSeek={(sec) => onMediaAction('seek', Number(sec.toFixed(2)))}
-                              />
-                            ) : (
-                              <AudioSpectrumCanvas
-                                bands={audio && 'bands' in audio ? audio.bands : undefined}
-                                subscribeAudio={subscribeAudio}
-                                isPlaying={Boolean(isPlaying)}
-                                frozen={disableIslandMotion}
-                                accentColor={ambientColor}
-                                theme={theme}
-                                height={34}
-                                barCount={16}
-                                mirror
+                      {tabs.map((tab) => {
+                        const active = activeTab === tab.id;
+                        return (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            onClick={() => setActiveTab(tab.id)}
+                            className={`relative px-2.5 py-1 rounded-full text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                              active
+                                ? isLight
+                                  ? 'text-[#0F172A]'
+                                  : 'text-white'
+                                : textSecondary
+                            }`}
+                          >
+                            {active && (
+                              <motion.span
+                                layoutId="island-tab-indicator"
+                                transition={SPRING}
+                                className={`absolute inset-0 rounded-full -z-10 ${
+                                  isLight
+                                    ? 'bg-white/90 shadow-sm'
+                                    : 'bg-white/20 border border-white/25'
+                                }`}
                               />
                             )}
+                            {tab.icon}
+                            <span>{tab.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex items-center gap-1.5 flex-shrink-0">
+                      {isEcoUltraLight && (
+                        <button
+                          type="button"
+                          title="Chế độ Siêu nhẹ (Eco) đang bật"
+                          onClick={() => setActiveTab('settings')}
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[10px] font-semibold cursor-pointer transition-colors ${
+                            isLight
+                              ? 'bg-emerald-500/14 border-emerald-600/28 text-emerald-800'
+                              : 'bg-emerald-500/18 border-emerald-400/30 text-emerald-300'
+                          }`}
+                        >
+                          <Leaf className="w-2.5 h-2.5" />
+                          <span>Eco</span>
+                        </button>
+                      )}
+
+                      <motion.button
+                        type="button"
+                        aria-label="Thu gọn Dynamic Island"
+                        onClick={collapseIsland}
+                        whileHover={!disableIslandMotion ? { scale: 1.1, rotate: 90 } : undefined}
+                        whileTap={!disableIslandMotion ? { scale: 0.88 } : undefined}
+                        transition={{ type: 'spring', stiffness: 420, damping: 24 }}
+                        className={`w-6 h-6 rounded-full border flex items-center justify-center cursor-pointer transition-colors ${pillBtn}`}
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </motion.button>
+                    </div>
+                  </motion.div>
+
+                  {/* Tab Body */}
+                  <div className="px-3.5 pb-3 pt-0.5 relative">
+                    <AnimatePresence mode="popLayout" initial={false}>
+                      <motion.div
+                        key={activeTab}
+                        initial={
+                          disableIslandMotion
+                            ? false
+                            : { opacity: 0, y: 10, scale: 0.965, filter: 'blur(6px)' }
+                        }
+                        animate={{ opacity: 1, y: 0, scale: 1, filter: 'blur(0px)' }}
+                        exit={
+                          disableIslandMotion
+                            ? { opacity: 0, transition: { duration: 0 } }
+                            : {
+                                opacity: 0,
+                                y: -8,
+                                scale: 0.97,
+                                filter: 'blur(5px)',
+                                transition: { duration: 0.16, ease: [0.32, 0.72, 0, 1] },
+                              }
+                        }
+                        transition={disableIslandMotion ? { duration: 0 } : WATERFALL_LAYER_SPRING}
+                      >
+                        {/* TAB 1: MUSIC */}
+                        {activeTab === 'music' && (
+                          <div className="flex flex-col gap-2">
+                            {!hasTrack ? (
+                              <div className="h-[174px] flex flex-col items-center justify-center text-center gap-2">
+                                <Music2 className="w-7 h-7 opacity-60" />
+                                <p className={`text-[12.5px] font-semibold ${textSecondary}`}>
+                                  Spotify hiện chưa phát nhạc
+                                </p>
+                                <button
+                                  type="button"
+                                  onClick={() => window.liquidAPI?.openSpotify?.()}
+                                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-[11.5px] font-semibold cursor-pointer ${pillBtn}`}
+                                >
+                                  <ExternalLink className="w-3.5 h-3.5" />
+                                  <span>Mở Spotify</span>
+                                </button>
+                              </div>
+                            ) : (
+                              <>
+                                {/* Waterfall Layer 2: Pure-GPU Artwork Bloom + Track Metadata */}
+                                <motion.div
+                                  initial={
+                                    disableIslandMotion
+                                      ? false
+                                      : { opacity: 0, y: -8, scale: 0.94, filter: 'blur(5px)' }
+                                  }
+                                  animate={{ opacity: 1, y: 0, scale: 1, filter: 'blur(0px)' }}
+                                  transition={
+                                    disableIslandMotion
+                                      ? { duration: 0 }
+                                      : { ...WATERFALL_LAYER_SPRING, delay: 0.055 }
+                                  }
+                                  className="flex items-center gap-3 min-w-0"
+                                >
+                                  <motion.div
+                                    initial={
+                                      disableIslandMotion
+                                        ? false
+                                        : { scale: 0.56, x: -16, y: -10, opacity: 0.4 }
+                                    }
+                                    animate={{ scale: 1, x: 0, y: 0, opacity: 1 }}
+                                    transition={
+                                      disableIslandMotion
+                                        ? { duration: 0 }
+                                        : {
+                                            type: 'spring',
+                                            stiffness: 235,
+                                            damping: 19.5,
+                                            mass: 0.85,
+                                            delay: 0.045,
+                                          }
+                                    }
+                                    className="flex-shrink-0"
+                                  >
+                                    <AlbumArtwork
+                                      thumbnailBase64={media?.thumbnailBase64 ?? null}
+                                      title={media?.title ?? 'Spotify'}
+                                      isPlaying={Boolean(isPlaying)}
+                                      animateSpin={Boolean(isPlaying) && !disableIslandMotion}
+                                      mode={artMode}
+                                      onToggleMode={() => setArtMode((m) => (m === 'card' ? 'vinyl' : 'card'))}
+                                      size={50}
+                                      accentRgb={accentRgb}
+                                      theme={theme}
+                                    />
+                                  </motion.div>
+                                  <div className="flex-1 min-w-0">
+                                    <MarqueeTitle
+                                      text={media?.title || 'Không rõ bài hát'}
+                                      active={Boolean(isPlaying) && !disableIslandMotion}
+                                      className="text-[13.5px] font-semibold leading-tight"
+                                    />
+                                    <p className={`text-[11.5px] truncate ${textSecondary}`}>
+                                      {media?.artist || 'Nghệ sĩ chưa rõ'}
+                                      {media?.album ? ` · ${media.album}` : ''}
+                                    </p>
+                                  </div>
+                                  <motion.button
+                                    type="button"
+                                    whileHover={!disableIslandMotion ? { scale: 1.05, y: -0.5 } : undefined}
+                                    whileTap={!disableIslandMotion ? { scale: 0.93 } : undefined}
+                                    transition={{ type: 'spring', stiffness: 460, damping: 26, mass: 0.6 }}
+                                    onClick={() =>
+                                      setMusicVisualMode((prev) => (prev === 'lyrics' ? 'wave' : 'lyrics'))
+                                    }
+                                    className={`px-2.5 py-0.5 rounded-full border text-[10px] font-semibold cursor-pointer flex-shrink-0 transition-colors ${pillBtn}`}
+                                    title={
+                                      musicVisualMode === 'lyrics'
+                                        ? 'Chuyển sang sóng âm'
+                                        : 'Chuyển sang lời bài hát'
+                                    }
+                                  >
+                                    {musicVisualMode === 'lyrics' ? 'Lời nhạc' : 'Sóng âm'}
+                                  </motion.button>
+                                </motion.div>
+
+                                {/* Waterfall Layer 3: Live Lyrics Stage / 16-Band Audio Spectrum */}
+                                <motion.div
+                                  initial={
+                                    disableIslandMotion
+                                      ? false
+                                      : { opacity: 0, y: 10, scale: 0.96, filter: 'blur(4px)' }
+                                  }
+                                  animate={{ opacity: 1, y: 0, scale: 1, filter: 'blur(0px)' }}
+                                  transition={
+                                    disableIslandMotion
+                                      ? { duration: 0 }
+                                      : { ...WATERFALL_LAYER_SPRING, delay: 0.095 }
+                                  }
+                                >
+                                  {showExpandedLyrics ? (
+                                    <SyncedLyricsView
+                                      media={media}
+                                      variant="island"
+                                      lines={lyricsLines}
+                                      synced={Boolean(lyricsPayload?.synced)}
+                                      instrumental={Boolean(lyricsPayload?.instrumental)}
+                                      loading={lyricsLoading}
+                                      positionSec={displayPosSec}
+                                      isPlaying={Boolean(isPlaying)}
+                                      animate={!disableIslandMotion}
+                                      accentColor={ambientColor}
+                                      theme={theme}
+                                      height={50}
+                                      onSeek={(sec) => onMediaAction('seek', Number(sec.toFixed(2)))}
+                                    />
+                                  ) : (
+                                    <AudioSpectrumCanvas
+                                      bands={audio && 'bands' in audio ? audio.bands : undefined}
+                                      subscribeAudio={subscribeAudio}
+                                      isPlaying={Boolean(isPlaying)}
+                                      frozen={disableIslandMotion}
+                                      accentColor={ambientColor}
+                                      theme={theme}
+                                      height={34}
+                                      barCount={16}
+                                      mirror
+                                    />
+                                  )}
+                                </motion.div>
+
+                                {/* Waterfall Layer 4: Seek Scrub Bar + Tactile Transport Controls */}
+                                <motion.div
+                                  initial={
+                                    disableIslandMotion
+                                      ? false
+                                      : { opacity: 0, y: 12, scale: 0.97 }
+                                  }
+                                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                                  transition={
+                                    disableIslandMotion
+                                      ? { duration: 0 }
+                                      : { ...WATERFALL_LAYER_SPRING, delay: 0.135 }
+                                  }
+                                  className="flex flex-col gap-2"
+                                >
 
                         {/* Seek bar */}
                         <div className="flex items-center gap-2">
@@ -2036,17 +2185,23 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                         {/* Transport + Volume */}
                         <div className="flex items-center justify-between gap-2 pt-0.5">
                           <div className="flex items-center gap-1.5">
-                            <button
+                            <motion.button
                               type="button"
                               aria-label="Bài trước"
+                              whileHover={!disableIslandMotion ? { scale: 1.09 } : undefined}
+                              whileTap={!disableIslandMotion ? { scale: 0.88 } : undefined}
+                              transition={{ type: 'spring', stiffness: 440, damping: 24 }}
                               onClick={() => onMediaAction('prev')}
                               className={`w-7 h-7 rounded-full border flex items-center justify-center cursor-pointer ${pillBtn}`}
                             >
                               <SkipBack className="w-3.5 h-3.5" />
-                            </button>
-                            <button
+                            </motion.button>
+                            <motion.button
                               type="button"
                               aria-label={isPlaying ? 'Tạm dừng' : 'Phát'}
+                              whileHover={!disableIslandMotion ? { scale: 1.1 } : undefined}
+                              whileTap={!disableIslandMotion ? { scale: 0.88 } : undefined}
+                              transition={{ type: 'spring', stiffness: 440, damping: 22 }}
                               onClick={() => onMediaAction('playPause')}
                               className="w-8 h-8 rounded-full border flex items-center justify-center cursor-pointer shadow"
                               style={{
@@ -2060,15 +2215,18 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                               ) : (
                                 <Play className="w-3.5 h-3.5 fill-current translate-x-[0.5px]" />
                               )}
-                            </button>
-                            <button
+                            </motion.button>
+                            <motion.button
                               type="button"
                               aria-label="Bài tiếp theo"
+                              whileHover={!disableIslandMotion ? { scale: 1.09 } : undefined}
+                              whileTap={!disableIslandMotion ? { scale: 0.88 } : undefined}
+                              transition={{ type: 'spring', stiffness: 440, damping: 24 }}
                               onClick={() => onMediaAction('next')}
                               className={`w-7 h-7 rounded-full border flex items-center justify-center cursor-pointer ${pillBtn}`}
                             >
                               <SkipForward className="w-3.5 h-3.5" />
-                            </button>
+                            </motion.button>
                           </div>
 
                           <div className={`flex items-center gap-2 px-2.5 py-1 rounded-full border ${pillBtn}`}>
@@ -2150,6 +2308,7 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                             </div>
                           </div>
                         </div>
+                        </motion.div>
                       </>
                     )}
                   </div>

@@ -2578,19 +2578,19 @@ impl AppState {
             return;
         };
         let hwnd = Self::extract_hwnd(&win);
-        let _ = win.set_focusable(focusable);
-        if focusable {
-            let _ = win.set_focus();
-        } else if top_most {
-            let _ = win.set_always_on_top(true);
-        }
         if hwnd != 0 {
             self.pinner.set_focusable(hwnd, focusable, top_most);
-            self.pinner.strip_chrome(hwnd, top_most);
             if !focusable && !top_most {
                 self.pinner.keep_bottom(hwnd);
             }
             self.hit_test.reapply_click_through(window_kind);
+        } else {
+            let _ = win.set_focusable(focusable);
+            if focusable {
+                let _ = win.set_focus();
+            } else if top_most {
+                let _ = win.set_always_on_top(true);
+            }
         }
     }
 
