@@ -5,8 +5,12 @@ import {
   formatTimeMmSs,
   interpolateMediaPosition,
 } from '../src/lib/formatters';
-import { findActiveLyricIndex } from '../src/lib/lyrics';
-import type { MediaState } from '../src/lib/types';
+import {
+  computeLyricLineProgress,
+  findActiveLyricIndex,
+  isInstrumentalInterlude,
+} from '../src/lib/lyrics';
+import type { LyricLine, MediaState } from '../src/lib/types';
 
 function makeMedia(overrides: Partial<MediaState> = {}): MediaState {
   return {
@@ -131,6 +135,110 @@ describe('formatters', () => {
       expect(findActiveLyricIndex(lines, 18.0, 0)).toBe(0);
       expect(findActiveLyricIndex(lines, 18.2)).toBe(1);
       expect(findActiveLyricIndex(lines, 99.0)).toBe(2);
+    });
+  });
+
+  describe('computeLyricLineProgress', () => {
+    it('returns 0 for out-of-bounds activeIndex or non-finite positionSec', () => {
+      const lines: LyricLine[] = [{ timeSec: 10, endTimeSec: 14, text: 'Hello world' }];
+      expect(computeLyricLineProgress(lines, -1, 11)).toBe(0);
+      expect(computeLyricLineProgress(lines, 1, 11)).toBe(0);
+      expect(computeLyricLineProgress(lines, 0, Number.NaN)).toBe(0);
+      expect(computeLyricLineProgress(lines, 0, Number.POSITIVE_INFINITY)).toBe(0);
+    });
+
+    it('interpolates character-weighted progress smoothly across word-timed lines', () => {
+      // 'Em là ai' -> 8 chars total: 'Em ' (3/8 = 0.375), 'là ' (3/8 = 0.375), 'ai' (2/8 = 0.25)
+      const lines: LyricLine[] = [
+        {
+          timeSec: 10,
+          endTimeSec: 12,
+          text: 'Em là ai',
+          words: [
+            { timeSec: 10.0, text: 'Em' },
+            { timeSec: 10.6, text: 'là' },
+            { timeSec: 11.2, text: 'ai' },
+          ],
+        },
+      ];
+
+      expect(computeLyricLineProgress(lines, 0, 9.5)).toBe(0);
+      expect(computeLyricLineProgress(lines, 0, 10.0)).toBe(0);
+      expect(computeLyricLineProgress(lines, 0, 10.3)).toBeCloseTo(0.1875, 5);
+      expect(computeLyricLineProgress(lines, 0, 10.6)).toBeCloseTo(0.375, 5);
+      expect(computeLyricLineProgress(lines, 0, 10.9)).toBeCloseTo(0.5625, 5);
+      expect(computeLyricLineProgress(lines, 0, 11.2)).toBeCloseTo(0.75, 5);
+      expect(computeLyricLineProgress(lines, 0, 11.6)).toBeCloseTo(0.875, 5);
+      expect(computeLyricLineProgress(lines, 0, 12.0)).toBe(1);
+      expect(computeLyricLineProgress(lines, 0, 15.0)).toBe(1);
+    });
+
+    it('interpolates line-timed progress within natural singing window and clamps to [0, 1]', () => {
+      const lines: LyricLine[] = [
+        // 36 chars -> natural window = 3.42s, capped by explicit endTimeSec = 13.0 (3.0s)
+        { timeSec: 10, endTimeSec: 13, text: 'Ngắm em thật lâu con tim anh yếu mềm' },
+        // 12 chars -> natural window = max(2.0, 1.14) = 2.0s -> caps 25s solo gap at 22.0s
+        { timeSec: 20, text: 'Short phrase' },
+        { timeSec: 45, text: 'After guitar solo' },
+      ];
+
+      expect(computeLyricLineProgress(lines, 0, 9.8)).toBe(0);
+      expect(computeLyricLineProgress(lines, 0, 10.0)).toBe(0);
+      expect(computeLyricLineProgress(lines, 0, 11.5)).toBeCloseTo(0.5, 5);
+      expect(computeLyricLineProgress(lines, 0, 13.0)).toBe(1);
+      expect(computeLyricLineProgress(lines, 0, 16.0)).toBe(1);
+
+      expect(computeLyricLineProgress(lines, 1, 21.0)).toBeCloseTo(0.5, 5);
+      expect(computeLyricLineProgress(lines, 1, 22.0)).toBe(1);
+      expect(computeLyricLineProgress(lines, 1, 35.0)).toBe(1);
+    });
+  });
+
+  describe('isInstrumentalInterlude', () => {
+    it('returns false for empty lyrics or non-finite positionSec', () => {
+      expect(isInstrumentalInterlude([], -1, 3)).toBe(false);
+      expect(
+        isInstrumentalInterlude([{ timeSec: 10, text: 'Line 1' }], -1, Number.NaN),
+      ).toBe(false);
+    });
+
+    it('detects pre-vocal intro >= 2.0s and exits 0.25s before first vocal line', () => {
+      const withIntro: LyricLine[] = [{ timeSec: 8.0, text: 'First verse' }];
+      expect(isInstrumentalInterlude(withIntro, -1, 2.0)).toBe(true);
+      expect(isInstrumentalInterlude(withIntro, -1, 7.6)).toBe(true);
+      expect(isInstrumentalInterlude(withIntro, -1, 7.8)).toBe(false);
+
+      const immediateStart: LyricLine[] = [{ timeSec: 1.2, text: 'Immediate vocal' }];
+      expect(isInstrumentalInterlude(immediateStart, -1, 0.3)).toBe(false);
+    });
+
+    it('stays false during active vocals and tight line transitions (< 8s)', () => {
+      const tightLines: LyricLine[] = [
+        { timeSec: 10.0, endTimeSec: 14.2, text: 'Em là ai từ đâu bước đến' },
+        { timeSec: 15.0, endTimeSec: 19.5, text: 'Ngọt ngào trong sương' },
+      ];
+      expect(isInstrumentalInterlude(tightLines, 0, 12.0)).toBe(false);
+      expect(isInstrumentalInterlude(tightLines, 0, 14.6)).toBe(false);
+    });
+
+    it('detects mid-song solo breaks after endTimeSec or natural phrase end', () => {
+      const soloLines: LyricLine[] = [
+        { timeSec: 28.0, endTimeSec: 35.0, text: 'Con tim anh yếu mềm' },
+        { timeSec: 52.0, text: 'Cầm tay anh dựa vai anh' },
+        { timeSec: 68.0, text: 'Final reprise after second solo' },
+      ];
+
+      // Line 0 has explicit endTimeSec = 35.0 -> interlude window is (35.8, 51.65)
+      expect(isInstrumentalInterlude(soloLines, 0, 31.5)).toBe(false);
+      expect(isInstrumentalInterlude(soloLines, 0, 35.5)).toBe(false);
+      expect(isInstrumentalInterlude(soloLines, 0, 36.0)).toBe(true);
+      expect(isInstrumentalInterlude(soloLines, 0, 44.0)).toBe(true);
+      expect(isInstrumentalInterlude(soloLines, 0, 51.75)).toBe(false);
+
+      // Line 1 has no explicit endTimeSec (23 chars -> 52 + max(2.5, 2.3) + 0.8 = 55.3)
+      expect(isInstrumentalInterlude(soloLines, 1, 53.5)).toBe(false);
+      expect(isInstrumentalInterlude(soloLines, 1, 56.0)).toBe(true);
+      expect(isInstrumentalInterlude(soloLines, 1, 67.8)).toBe(false);
     });
   });
 });

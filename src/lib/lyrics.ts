@@ -1,31 +1,145 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { LyricLine, LyricsPayload, MediaState } from './types';
+import type { LyricLine, LyricWord, LyricsPayload, MediaState } from './types';
 import { interpolateMediaPosition } from './formatters';
 
 const MAX_CLIENT_LYRICS_CACHE = 24;
 const clientLyricsCache = new Map<string, LyricsPayload>();
 const inflightLyricsRequests = new Map<string, Promise<LyricsPayload>>();
 
+function createDemoTimedLine(timeSec: number, endTimeSec: number, text: string): LyricLine {
+  const tokens = text.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length < 2 || endTimeSec <= timeSec) {
+    return { timeSec, endTimeSec, text };
+  }
+  const spanSec = Math.max(0.4, endTimeSec - timeSec - 0.18);
+  const weights = tokens.map((tok) =>
+    Math.max(1, tok.length + (/[,.!?…]$/.test(tok) ? 1.8 : 0.4)),
+  );
+  const totalWeight = weights.reduce((acc, w) => acc + w, 0);
+  let cursorWeight = 0;
+  const words: LyricWord[] = tokens.map((tok, idx) => {
+    const wTime =
+      idx === 0
+        ? timeSec
+        : Math.round((timeSec + (cursorWeight / totalWeight) * spanSec) * 100) / 100;
+    cursorWeight += weights[idx];
+    return { timeSec: wTime, text: tok };
+  });
+  return { timeSec, endTimeSec, text, words };
+}
+
 const DEMO_LYRICS_BY_TITLE: Record<string, LyricLine[]> = {
   'anh chỉ muốn': [
-    { timeSec: 0, text: 'Anh chỉ muốn lái xe đưa em đi dạo vòng quanh thành phố đêm nay' },
-    { timeSec: 6.5, text: 'Gió nhẹ mơn man qua làn tóc, chẳng cần bận tâm ngày mai' },
-    { timeSec: 13.2, text: 'Đèn đường vàng nghiêng bóng đôi mình giữa màn sương mờ' },
-    { timeSec: 19.8, text: 'Chỉ cần có em ngồi cạnh bên, mọi âu lo hóa thành thơ' },
-    { timeSec: 26.5, text: 'Đưa tay bắt lấy từng nhịp ngân vang dịu êm...' },
+    createDemoTimedLine(
+      0,
+      6.1,
+      'Anh chỉ muốn lái xe đưa em đi dạo vòng quanh thành phố đêm nay',
+    ),
+    createDemoTimedLine(
+      6.5,
+      12.8,
+      'Gió nhẹ mơn man qua làn tóc, chẳng cần bận tâm ngày mai',
+    ),
+    createDemoTimedLine(
+      13.2,
+      19.3,
+      'Đèn đường vàng nghiêng bóng đôi mình giữa màn sương mờ',
+    ),
+    createDemoTimedLine(
+      19.8,
+      26.0,
+      'Chỉ cần có em ngồi cạnh bên, mọi âu lo hóa thành thơ',
+    ),
+    createDemoTimedLine(26.5, 32.2, 'Đưa tay bắt lấy từng nhịp ngân vang dịu êm...'),
+    createDemoTimedLine(
+      44.0,
+      50.4,
+      'Phố khuya lấp lánh ánh đèn trôi qua khung gương nhỏ',
+    ),
+    createDemoTimedLine(
+      51.0,
+      57.4,
+      'Nghe tiếng em cười khẽ hòa cùng làn gió tự do',
+    ),
+    createDemoTimedLine(
+      58.0,
+      64.5,
+      'Chẳng vội vàng chi khi đêm vẫn còn dài phía trước',
+    ),
+    createDemoTimedLine(
+      65.2,
+      71.8,
+      'Mỗi cung đường quen bỗng dịu dàng theo từng nhịp bước',
+    ),
+    createDemoTimedLine(
+      72.4,
+      79.0,
+      'Anh chỉ muốn lái xe đưa em đi dạo vòng quanh thành phố đêm nay',
+    ),
+    createDemoTimedLine(
+      79.6,
+      86.0,
+      'Gió nhẹ mơn man qua làn tóc, chẳng cần bận tâm ngày mai',
+    ),
+    createDemoTimedLine(
+      86.6,
+      93.0,
+      'Chỉ cần có em ngồi cạnh bên, mọi âu lo hóa thành thơ',
+    ),
+    createDemoTimedLine(93.6, 100.2, 'Đưa tay bắt lấy từng nhịp ngân vang dịu êm...'),
   ],
   'nơi này có anh': [
-    { timeSec: 0, text: 'Em là ai từ đâu bước đến nơi đây dịu dàng chân phương' },
-    { timeSec: 5.2, text: 'Em là ai tựa như ánh nắng ban mai ngọt ngào trong sương' },
-    { timeSec: 10.4, text: 'Ngắm em thật lâu, con tim anh yếu mềm' },
-    { timeSec: 15.6, text: 'Đắm say từ phút đó, từng giây trôi yêu thêm' },
-    { timeSec: 21.0, text: 'Cầm tay anh, dựa vai anh, kề bên anh nơi này có anh' },
+    createDemoTimedLine(
+      0,
+      4.9,
+      'Em là ai từ đâu bước đến nơi đây dịu dàng chân phương',
+    ),
+    createDemoTimedLine(
+      5.2,
+      10.1,
+      'Em là ai tựa như ánh nắng ban mai ngọt ngào trong sương',
+    ),
+    createDemoTimedLine(10.4, 15.2, 'Ngắm em thật lâu, con tim anh yếu mềm'),
+    createDemoTimedLine(15.6, 20.6, 'Đắm say từ phút đó, từng giây trôi yêu thêm'),
+    createDemoTimedLine(
+      21.0,
+      26.8,
+      'Cầm tay anh, dựa vai anh, kề bên anh nơi này có anh',
+    ),
+    createDemoTimedLine(
+      36.5,
+      42.0,
+      'Khép đôi mi thật lâu, nguyện mãi bên cạnh nhau',
+    ),
+    createDemoTimedLine(
+      42.5,
+      48.6,
+      'Cầm tay anh, dựa vai anh, kề bên anh nơi này có anh',
+    ),
   ],
   'chuyện đôi ta': [
-    { timeSec: 0, text: 'Tung tăng ngày nắng vương trên hàng cây xanh màu' },
-    { timeSec: 5.8, text: 'Ghi lại từng khoảnh khắc đôi ta còn bên nhau' },
-    { timeSec: 11.6, text: 'Dù thời gian trôi đi thật mau, kỷ niệm vẫn giữ nguyên vẹn đầu' },
-    { timeSec: 17.8, text: 'Nhẹ nhàng câu hát ngân lên giữa chiều thu êm...' },
+    createDemoTimedLine(
+      0,
+      5.4,
+      'Tung tăng ngày nắng vương trên hàng cây xanh màu',
+    ),
+    createDemoTimedLine(
+      5.8,
+      11.2,
+      'Ghi lại từng khoảnh khắc đôi ta còn bên nhau',
+    ),
+    createDemoTimedLine(
+      11.6,
+      17.3,
+      'Dù thời gian trôi đi thật mau, kỷ niệm vẫn giữ nguyên vẹn đầu',
+    ),
+    createDemoTimedLine(17.8, 23.4, 'Nhẹ nhàng câu hát ngân lên giữa chiều thu êm...'),
+    createDemoTimedLine(
+      33.5,
+      39.4,
+      'Ghi lại từng khoảnh khắc đôi ta còn bên nhau',
+    ),
+    createDemoTimedLine(39.8, 45.8, 'Nhẹ nhàng câu hát ngân lên giữa chiều thu êm...'),
   ],
 };
 
@@ -76,6 +190,183 @@ export function findActiveLyricIndex(
     }
   }
   return ans;
+}
+
+/**
+ * Computes Apple-Music-style normalized `[0, 1]` karaoke sweep progress for `lines[activeIndex]`.
+ * Uses character-weighted word segments when enhanced `<mm:ss.xx>` `words` are available, or smooth
+ * singing-window line interpolation otherwise.
+ */
+export function computeLyricLineProgress(
+  lines: readonly LyricLine[],
+  activeIndex: number,
+  positionSec: number,
+): number {
+  if (
+    activeIndex < 0 ||
+    activeIndex >= lines.length ||
+    !Number.isFinite(positionSec)
+  ) {
+    return 0;
+  }
+
+  const line = lines[activeIndex];
+  const nextLine = lines[activeIndex + 1];
+  const naturalWindowSec = Math.max(2.0, Math.min(7.5, line.text.length * 0.095));
+  const naturalEndSec = line.timeSec + naturalWindowSec;
+
+  if (line.words && line.words.length >= 2) {
+    const words = line.words;
+    if (positionSec <= words[0].timeSec) {
+      return 0;
+    }
+
+    const weights: number[] = [];
+    let cursor = 0;
+    for (let i = 0; i < words.length; i++) {
+      const wText = words[i].text;
+      const matchIdx = wText.length > 0 ? line.text.indexOf(wText, cursor) : -1;
+      if (matchIdx >= cursor) {
+        let endCursor =
+          i === words.length - 1 ? line.text.length : matchIdx + wText.length;
+        while (endCursor < line.text.length && line.text[endCursor] === ' ') {
+          endCursor++;
+        }
+        weights.push(Math.max(1, endCursor - cursor));
+        cursor = endCursor;
+      } else {
+        weights.push(Math.max(1, wText.length + (i < words.length - 1 ? 1 : 0)));
+      }
+    }
+
+    const totalWeight = weights.reduce((sum, w) => sum + w, 0);
+    if (totalWeight <= 0) {
+      return 0;
+    }
+
+    const lastWord = words[words.length - 1];
+    const avgStepSec = Math.max(
+      0.35,
+      Math.min(2.0, (lastWord.timeSec - words[0].timeSec) / (words.length - 1) || 0.6),
+    );
+    const hasExplicitEnd =
+      typeof line.endTimeSec === 'number' &&
+      Number.isFinite(line.endTimeSec) &&
+      line.endTimeSec > lastWord.timeSec &&
+      (!nextLine || line.endTimeSec < nextLine.timeSec);
+    const lastWordEndSec = hasExplicitEnd
+      ? Math.min(line.endTimeSec!, Math.max(naturalEndSec, lastWord.timeSec + 4.5))
+      : nextLine && Number.isFinite(nextLine.timeSec) && nextLine.timeSec > lastWord.timeSec
+        ? Math.min(nextLine.timeSec, Math.max(naturalEndSec, lastWord.timeSec + 2.5))
+        : lastWord.timeSec + avgStepSec;
+
+    if (positionSec >= lastWordEndSec) {
+      return 1;
+    }
+
+    let cumulativeWeight = 0;
+    for (let k = 0; k < words.length; k++) {
+      const startSec = words[k].timeSec;
+      const endSec = k < words.length - 1 ? words[k + 1].timeSec : lastWordEndSec;
+      const w = weights[k];
+
+      if (positionSec < endSec || k === words.length - 1) {
+        if (positionSec <= startSec) {
+          return Math.min(1, Math.max(0, cumulativeWeight / totalWeight));
+        }
+        const segDuration = endSec - startSec;
+        const segFrac =
+          segDuration > 0
+            ? Math.min(1, Math.max(0, (positionSec - startSec) / segDuration))
+            : 1;
+        return Math.min(1, Math.max(0, (cumulativeWeight + w * segFrac) / totalWeight));
+      }
+      cumulativeWeight += w;
+    }
+
+    return 1;
+  }
+
+  if (positionSec <= line.timeSec) {
+    return 0;
+  }
+  const candidateEndSec =
+    typeof line.endTimeSec === 'number' &&
+    Number.isFinite(line.endTimeSec) &&
+    line.endTimeSec > line.timeSec
+      ? line.endTimeSec
+      : nextLine && Number.isFinite(nextLine.timeSec) && nextLine.timeSec > line.timeSec
+        ? nextLine.timeSec
+        : naturalEndSec;
+  const effectiveEndSec = Math.min(candidateEndSec, naturalEndSec);
+  if (effectiveEndSec <= line.timeSec || positionSec >= effectiveEndSec) {
+    return 1;
+  }
+  return Math.min(
+    1,
+    Math.max(0, (positionSec - line.timeSec) / (effectiveEndSec - line.timeSec)),
+  );
+}
+
+function resolveMidSongInterludeWindow(
+  line: LyricLine,
+  nextLine: LyricLine | undefined,
+): { startSec: number; endSec: number } | null {
+  if (!nextLine || !Number.isFinite(nextLine.timeSec) || !Number.isFinite(line.timeSec)) {
+    return null;
+  }
+  if (nextLine.timeSec - line.timeSec < 8.0) {
+    return null;
+  }
+  const explicitPhraseEnd =
+    typeof line.endTimeSec === 'number' &&
+    Number.isFinite(line.endTimeSec) &&
+    line.endTimeSec > line.timeSec &&
+    line.endTimeSec < nextLine.timeSec
+      ? line.endTimeSec
+      : undefined;
+  const phraseEndSec =
+    explicitPhraseEnd ??
+    Math.min(
+      nextLine.timeSec - 2.0,
+      line.timeSec + Math.max(2.5, line.text.length * 0.1),
+    );
+  const startSec = phraseEndSec + 0.8;
+  const endSec = nextLine.timeSec - 0.35;
+  if (startSec >= endSec) {
+    return null;
+  }
+  return { startSec, endSec };
+}
+
+/**
+ * Detects whether playback is currently inside an Apple-Music-style `• • •` instrumental interlude
+ * (either a >=2s pre-vocal intro or a mid-song solo break of >=8s after the active vocal phrase ends).
+ */
+export function isInstrumentalInterlude(
+  lines: readonly LyricLine[],
+  activeIndex: number,
+  positionSec: number,
+): boolean {
+  if (lines.length === 0 || !Number.isFinite(positionSec)) {
+    return false;
+  }
+  if (activeIndex < 0) {
+    return (
+      activeIndex === -1 &&
+      lines[0].timeSec >= 2.0 &&
+      lines[0].timeSec - positionSec > 0.25
+    );
+  }
+  if (activeIndex >= lines.length) {
+    return false;
+  }
+  const nextLine = lines[activeIndex + 1];
+  const window = resolveMidSongInterludeWindow(lines[activeIndex], nextLine);
+  if (!window || !nextLine) {
+    return false;
+  }
+  return positionSec > window.startSec && nextLine.timeSec - positionSec > 0.35;
 }
 
 /**
@@ -184,15 +475,15 @@ export function useTrackLyrics(
 }
 
 /**
- * Exact-timestamp event-driven hook that wakes ONLY at the exact millisecond the next lyric line
- * begins (0% idle CPU polling between lyric lines!).
+ * Exact-timestamp event-driven hook that wakes ONLY at vocal line boundaries and mid-song
+ * instrumental break transitions (`endTimeSec` / interlude windows) with 0% idle CPU polling.
  */
 export function useExactLyricIndex(
   media: MediaState | null,
   lines: readonly LyricLine[],
   paused = false,
 ): number {
-  const [, setTick] = useState(0);
+  const [tick, setTick] = useState(0);
   const isPlaying = media?.status === 'Playing' && !paused;
 
   const activeIndex = useMemo(() => {
@@ -208,12 +499,52 @@ export function useExactLyricIndex(
   useEffect(() => {
     if (!isPlaying || !media || lines.length === 0) return;
     const nowPos = interpolateMediaPosition(media, Date.now());
-    const idx = findActiveLyricIndex(lines, nowPos);
-    const nextIdx = idx + 1;
-    if (nextIdx >= lines.length) return;
-
     const leadSec = 0.14;
-    const delaySec = Math.max(0.04, lines[nextIdx].timeSec - (nowPos + leadSec) + 0.015);
+    const idx = findActiveLyricIndex(lines, nowPos, leadSec);
+    const nextIdx = idx + 1;
+
+    const candidates: number[] = [];
+
+    if (idx === -1) {
+      if (lines[0].timeSec >= 2.0) {
+        const introInterludeEnd = lines[0].timeSec - 0.25;
+        if (introInterludeEnd > nowPos) {
+          candidates.push(introInterludeEnd);
+        }
+      }
+    } else if (idx >= 0 && idx < lines.length) {
+      const currentLine = lines[idx];
+      const nextLine = lines[nextIdx];
+      if (
+        typeof currentLine.endTimeSec === 'number' &&
+        Number.isFinite(currentLine.endTimeSec) &&
+        currentLine.endTimeSec > nowPos &&
+        (!nextLine || currentLine.endTimeSec < nextLine.timeSec - leadSec)
+      ) {
+        candidates.push(currentLine.endTimeSec);
+      }
+      const interlude = resolveMidSongInterludeWindow(currentLine, nextLine);
+      if (interlude) {
+        if (interlude.startSec > nowPos) {
+          candidates.push(interlude.startSec);
+        }
+        if (interlude.endSec > nowPos) {
+          candidates.push(interlude.endSec);
+        }
+      }
+    }
+
+    if (nextIdx >= 0 && nextIdx < lines.length) {
+      const nextLineWakeSec = Math.max(0, lines[nextIdx].timeSec - leadSec);
+      if (nextLineWakeSec > nowPos) {
+        candidates.push(nextLineWakeSec);
+      }
+    }
+
+    if (candidates.length === 0) return;
+
+    const nextBoundarySec = Math.min(...candidates);
+    const delaySec = Math.max(0.04, nextBoundarySec - nowPos + 0.02);
     const timer = window.setTimeout(() => {
       setTick((n) => n + 1);
     }, Math.min(15000, Math.ceil(delaySec * 1000)));
@@ -228,6 +559,7 @@ export function useExactLyricIndex(
     lines,
     liveIndex,
     activeIndex,
+    tick,
   ]);
 
   return liveIndex;

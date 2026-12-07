@@ -187,9 +187,16 @@ export interface MediaState {
   updatedAt: number;
 }
 
-export interface LyricLine {
+export interface LyricWord {
   timeSec: number;
   text: string;
+}
+
+export interface LyricLine {
+  timeSec: number;
+  endTimeSec?: number;
+  text: string;
+  words?: LyricWord[];
 }
 
 export interface LyricsQuery {
