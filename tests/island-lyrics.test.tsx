@@ -170,9 +170,9 @@ describe('macOS Dynamic Island Fluid Morphing Pill, Blur-Morph Lyrics & Hit-Test
     const mediumWidth = Number(surface.getAttribute('data-target-width'));
     expect(mediumWidth).toBeGreaterThan(COMPACT_LYRIC_MIN_WIDTH);
     expect(mediumWidth).toBeLessThan(COMPACT_LYRIC_MAX_WIDTH);
-    expect(mediumWidth % 12).toBe(0);
+    expect(mediumWidth % 8).toBe(0);
 
-    // 3. Long phrase -> caps cleanly at 416px max pill width (well inside 520px window)
+    // 3. Long phrase -> caps cleanly at 448px max pill width (well inside 520px window)
     rerender(
       <DynamicIsland
         {...baseProps}
@@ -196,7 +196,9 @@ describe('macOS Dynamic Island Fluid Morphing Pill, Blur-Morph Lyrics & Hit-Test
 
     // 4. Expanded Music tab gives SyncedLyricsView 50px height inside 262px expanded shell
     fireEvent.click(container.querySelector('button')!);
-    expect(Number(surface.getAttribute('data-target-height'))).toBe(262);
+    await waitFor(() => {
+      expect(Number(surface.getAttribute('data-target-height'))).toBe(262);
+    });
     const toggleBtn = screen.getByRole('button', { name: 'Lời nhạc' });
     fireEvent.click(toggleBtn);
     expect(Number(surface.getAttribute('data-target-height'))).toBe(244);
@@ -344,7 +346,25 @@ describe('macOS Dynamic Island Fluid Morphing Pill, Blur-Morph Lyrics & Hit-Test
     expect(lyricSpan.style.transform).toMatch(/^translate3d\(-\d+(\.\d+)?px, 0, 0\)$/);
     expect(viewport.style.maskImage).toContain('linear-gradient(90deg');
 
-    // 2. Eco ultraLight -> cancels RAF, strips GPU blur/karaoke/pan styles, preserves clean readable text
+    // 2. Desktop occluded (runtime.frozen = true, fullscreenActive = false) -> MUST KEEP full fluid morphing & 60fps karaoke!
+    rafSpy.mockClear();
+    rerender(
+      <DynamicIsland
+        {...makeProps({
+          ...demo.runtime,
+          desktopOccluded: true,
+          fullscreenActive: false,
+          effectivePerformanceMode: 'balanced',
+          frozen: true,
+        })}
+      />,
+    );
+
+    const occludedSpan = container.querySelector<HTMLElement>('[data-compact-lyric="true"]')!;
+    expect(occludedSpan.style.backgroundImage).toContain('linear-gradient(90deg');
+    expect(occludedSpan.style.transform).toMatch(/^translate3d\(-\d+(\.\d+)?px, 0, 0\)$/);
+
+    // 3. Eco ultraLight -> cancels RAF, strips GPU blur/karaoke/pan styles, preserves clean readable text
     rafSpy.mockClear();
     rerender(
       <DynamicIsland
@@ -363,21 +383,26 @@ describe('macOS Dynamic Island Fluid Morphing Pill, Blur-Morph Lyrics & Hit-Test
     expect(ecoViewport.style.maskImage).toBe('');
     expect(ecoMorph.style.filter).toBe('');
 
-    // 3. runtime.frozen -> also keeps 0 RAF and 0 blur filter even in balanced/epic mode
+    // 4. Fullscreen game active (fullscreenActive = true, frozen = true) -> keeps 0 RAF and 0 blur filter
     rafSpy.mockClear();
     rerender(
       <DynamicIsland
-        {...makeProps({ ...demo.runtime, effectivePerformanceMode: 'epic', frozen: true })}
+        {...makeProps({
+          ...demo.runtime,
+          fullscreenActive: true,
+          effectivePerformanceMode: 'epic',
+          frozen: true,
+        })}
       />,
     );
 
-    const frozenSpan = container.querySelector<HTMLElement>('[data-compact-lyric="true"]')!;
-    const frozenMorph = container.querySelector<HTMLElement>('[data-lyric-morph-key]')!;
+    const fullscreenSpan = container.querySelector<HTMLElement>('[data-compact-lyric="true"]')!;
+    const fullscreenMorph = container.querySelector<HTMLElement>('[data-lyric-morph-key]')!;
     expect(rafSpy).not.toHaveBeenCalled();
-    expect(frozenSpan.textContent).toBe(enhancedLine.text);
-    expect(frozenSpan.style.backgroundImage).toBe('');
-    expect(frozenSpan.style.transform).toBe('');
-    expect(frozenMorph.style.filter).toBe('');
+    expect(fullscreenSpan.textContent).toBe(enhancedLine.text);
+    expect(fullscreenSpan.style.backgroundImage).toBe('');
+    expect(fullscreenSpan.style.transform).toBe('');
+    expect(fullscreenMorph.style.filter).toBe('');
   });
 
   it('coalesces 60fps ResizeObserver pill width morphs in IslandView (~90ms) with 8px horizontal pad and 4px width quantization', async () => {

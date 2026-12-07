@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, MotionConfig, motion, useAnimationControls } from 'framer-motion';
 import {
   ArrowDown,
   ArrowUp,
@@ -135,16 +135,23 @@ const PHASE_LABELS: Record<PomodoroPhase, string> = {
 
 const SHELL_SPRING = {
   type: 'spring' as const,
-  stiffness: 380,
-  damping: 31,
-  mass: 0.82,
+  stiffness: 350,
+  damping: 25,
+  mass: 0.78,
+};
+
+const CONTINUUM_STAGE_SPRING = {
+  type: 'spring' as const,
+  stiffness: 365,
+  damping: 27,
+  mass: 0.76,
 };
 
 const LYRIC_MORPH_SPRING = {
   type: 'spring' as const,
-  stiffness: 390,
-  damping: 30,
-  mass: 0.76,
+  stiffness: 360,
+  damping: 27,
+  mass: 0.78,
 };
 
 const SPRING = {
@@ -154,10 +161,10 @@ const SPRING = {
   mass: 0.8,
 };
 
-export const COMPACT_LYRIC_MIN_WIDTH = 268;
-export const COMPACT_LYRIC_MAX_WIDTH = 416;
-const COMPACT_LYRIC_QUANTIZE_STEP = 12;
-const MAX_PILL_TEXT_VIEWPORT_PX = 312;
+export const COMPACT_LYRIC_MIN_WIDTH = 256;
+export const COMPACT_LYRIC_MAX_WIDTH = 448;
+const COMPACT_LYRIC_QUANTIZE_STEP = 8;
+const MAX_PILL_TEXT_VIEWPORT_PX = 340;
 
 /** Estimates rendered pixel width of a 12px semibold lyric phrase across Latin/Vietnamese/CJK glyphs. */
 export function estimateLyricTextWidthPx(text: string): number {
@@ -180,19 +187,25 @@ export function estimateLyricTextWidthPx(text: string): number {
 }
 
 /**
- * Computes an organic, 12px-quantized compact pill width between 268px and 416px
- * adapted to the active lyric phrase length (falling back to 268px during intro/interlude).
+ * Computes an organic, 8px-quantized compact pill width between 256px and 448px
+ * adapted to the real measured or estimated active lyric phrase length
+ * (falling back to 256px during intro/interlude).
  */
 export function computeCompactLyricPillWidth(
   lyricText: string | null | undefined,
   isEcoUltraLight = false,
+  measuredTextPx?: number | null,
 ): number {
   const trimmed = lyricText?.trim() ?? '';
   if (!trimmed) {
     return COMPACT_LYRIC_MIN_WIDTH;
   }
-  const chromePx = isEcoUltraLight ? 136 : 120;
-  const rawWidth = chromePx + estimateLyricTextWidthPx(trimmed);
+  const chromePx = isEcoUltraLight ? 132 : 116;
+  const textPx =
+    typeof measuredTextPx === 'number' && Number.isFinite(measuredTextPx) && measuredTextPx > 0
+      ? measuredTextPx
+      : estimateLyricTextWidthPx(trimmed);
+  const rawWidth = chromePx + textPx;
   const quantized =
     Math.round(rawWidth / COMPACT_LYRIC_QUANTIZE_STEP) * COMPACT_LYRIC_QUANTIZE_STEP;
   return Math.min(COMPACT_LYRIC_MAX_WIDTH, Math.max(COMPACT_LYRIC_MIN_WIDTH, quantized));
@@ -446,7 +459,7 @@ const CompactIslandLyricTicker = React.memo(function CompactIslandLyricTicker({
             const pillEl = currentViewport.closest<HTMLElement>('[data-island-surface="true"]');
             const pillRectW = pillEl?.getBoundingClientRect().width ?? 0;
             const effectiveClientW =
-              pillRectW > 0 && pillRectW < 396
+              pillRectW > 0 && pillRectW < COMPACT_LYRIC_MAX_WIDTH - 16
                 ? Math.max(clientW, MAX_PILL_TEXT_VIEWPORT_PX)
                 : clientW;
             overflowPx = Math.max(0, Math.ceil(scrollW - effectiveClientW));
@@ -598,9 +611,9 @@ const CompactIslandLyricTicker = React.memo(function CompactIslandLyricTicker({
           ref={morphRef}
           key={morphKey}
           data-lyric-morph-key={morphKey}
-          initial={{ opacity: 0, y: 9, scale: 0.94, filter: 'blur(4.5px)' }}
+          initial={{ opacity: 0, y: 12, scale: 0.92, filter: 'blur(6px)' }}
           animate={{ opacity: 1, y: 0, scale: 1, filter: 'blur(0px)' }}
-          exit={{ opacity: 0, y: -9, scale: 0.95, filter: 'blur(4.5px)' }}
+          exit={{ opacity: 0, y: -12, scale: 0.93, filter: 'blur(6px)' }}
           transition={LYRIC_MORPH_SPRING}
           className="w-full min-w-0"
         >
@@ -653,6 +666,9 @@ export const DynamicIsland = React.memo(function DynamicIsland({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [seekFraction, setSeekFraction] = useState<number | null>(null);
   const [browserPeeked, setBrowserPeeked] = useState(false);
+  const [pillHovered, setPillHovered] = useState(false);
+  const [pillPressed, setPillPressed] = useState(false);
+  const [measuredLyricPx, setMeasuredLyricPx] = useState<number | null>(null);
 
   const isElectron = typeof window !== 'undefined' && Boolean(window.liquidAPI);
   const pointerInsideRef = useRef(false);
@@ -663,6 +679,8 @@ export const DynamicIsland = React.memo(function DynamicIsland({
   const lastExternalToastIdRef = useRef<number | null>(null);
   const seekBarRef = useRef<HTMLDivElement | null>(null);
   const volBarRef = useRef<HTMLDivElement | null>(null);
+  const lyricMeasureRef = useRef<HTMLSpanElement | null>(null);
+  const liquidDeformControls = useAnimationControls();
 
   const isEcoUltraLight = runtime?.effectivePerformanceMode === 'ultraLight';
 
@@ -718,13 +736,38 @@ export const DynamicIsland = React.memo(function DynamicIsland({
   const isCompactLyricsArmed = Boolean(
     isPlaying && musicVisualMode === 'lyrics' && hasLoadedLyrics,
   );
+
+  // Measure actual rendered pixel width of the active lyric phrase in WebView2 (falls back in JSDOM)
+  useLayoutEffect(() => {
+    if (!compactLyricText) {
+      setMeasuredLyricPx(null);
+      return;
+    }
+    const el = lyricMeasureRef.current;
+    if (!el) {
+      setMeasuredLyricPx(null);
+      return;
+    }
+    el.textContent = compactLyricText;
+    const w = Math.ceil(el.scrollWidth || el.getBoundingClientRect().width);
+    el.textContent = '';
+    setMeasuredLyricPx(w > 0 ? w : null);
+  }, [compactLyricText]);
+
   const compactPillWidth = isCompactLyricsArmed
-    ? computeCompactLyricPillWidth(compactLyricText, isEcoUltraLight)
+    ? computeCompactLyricPillWidth(compactLyricText, isEcoUltraLight, measuredLyricPx)
     : isEcoUltraLight
       ? 248
       : 232;
   const compactPillHeight = isCompactLyricsArmed && compactLyricText ? 40 : 38;
-  const disableIslandMotion = Boolean(runtime?.frozen) || isEcoUltraLight;
+
+  // CRITICAL: Dynamic Island is a TOPMOST floating hardware-like pill above windows.
+  // Never freeze its spring morphing just because `runtime.frozen` (desktop wallpaper occluded) is true!
+  // Only disable Island animations in Eco Ultra-Light, fullscreen exclusive games, or when hidden/disabled.
+  const isIslandSuspended =
+    isHidden || Boolean(runtime?.fullscreenActive) || runtime?.studioEnabled === false;
+  const disableIslandMotion = isEcoUltraLight || isIslandSuspended;
+  const disableCompactTickerMotion = disableIslandMotion || isTucked;
 
   // Clock tick for compact idle state & expanded media seek-bar interpolation
   useEffect(() => {
@@ -767,6 +810,8 @@ export const DynamicIsland = React.memo(function DynamicIsland({
   const collapseIsland = useCallback(() => {
     pointerInsideRef.current = false;
     draggingRef.current = false;
+    setPillHovered(false);
+    setPillPressed(false);
     if (pulseTimerRef.current !== null) {
       window.clearTimeout(pulseTimerRef.current);
       pulseTimerRef.current = null;
@@ -1048,6 +1093,114 @@ export const DynamicIsland = React.memo(function DynamicIsland({
     };
   }, [onPulseInteractiveChange]);
 
+  const isPillState = islandMode === 'compact' || islandMode === 'pulse';
+  const pillScaleX =
+    !disableIslandMotion && isPillState
+      ? pillPressed
+        ? 0.962
+        : pillHovered
+          ? 1.028
+          : 1
+      : 1;
+  const pillScaleY =
+    !disableIslandMotion && isPillState
+      ? pillPressed
+        ? 0.922
+        : pillHovered
+          ? 1.045
+          : 1
+      : 1;
+  const pillOffsetY =
+    !disableIslandMotion && isPillState
+      ? pillPressed
+        ? 5.5
+        : pillHovered
+          ? 7
+          : 6
+      : 6;
+
+  // Volume-preserving Apple Dynamic Island liquid droplet impulse on state, tab, and lyric morphs
+  const prevMorphStateRef = useRef<{
+    mode: typeof islandMode;
+    tab: IslandTab;
+    lyricIdx: number;
+    width: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const prev = prevMorphStateRef.current;
+    prevMorphStateRef.current = {
+      mode: islandMode,
+      tab: activeTab,
+      lyricIdx: compactLyricIdx,
+      width: compactPillWidth,
+    };
+    if (!prev || disableIslandMotion || islandMode === 'hidden') {
+      return;
+    }
+
+    if (prev.mode !== islandMode) {
+      if (islandMode === 'expanded') {
+        void liquidDeformControls.start({
+          scaleX: [0.94, 1.026, 1],
+          scaleY: [0.91, 1.02, 1],
+          transition: { duration: 0.42, ease: [0.22, 1, 0.36, 1] },
+        });
+      } else if (prev.mode === 'expanded' && islandMode === 'compact') {
+        void liquidDeformControls.start({
+          scaleX: [1.05, 0.972, 1],
+          scaleY: [1.04, 0.968, 1],
+          transition: { duration: 0.38, ease: [0.22, 1, 0.36, 1] },
+        });
+      } else if (prev.mode === 'tucked' && (islandMode === 'compact' || islandMode === 'pulse')) {
+        void liquidDeformControls.start({
+          scaleX: [0.88, 1.035, 1],
+          scaleY: [0.76, 1.045, 1],
+          transition: { duration: 0.4, ease: [0.22, 1, 0.36, 1] },
+        });
+      } else if (islandMode === 'pulse') {
+        void liquidDeformControls.start({
+          scaleX: [0.96, 1.032, 1],
+          scaleY: [1.03, 0.975, 1],
+          transition: { duration: 0.36, ease: [0.22, 1, 0.36, 1] },
+        });
+      }
+      return;
+    }
+
+    if (islandMode === 'expanded' && prev.tab !== activeTab) {
+      void liquidDeformControls.start({
+        scaleX: [1, 0.988, 1],
+        scaleY: [1, 1.018, 1],
+        transition: { duration: 0.32, ease: [0.22, 1, 0.36, 1] },
+      });
+      return;
+    }
+
+    if (
+      islandMode === 'compact' &&
+      isCompactLyricsArmed &&
+      prev.lyricIdx !== compactLyricIdx
+    ) {
+      const deltaW = compactPillWidth - prev.width;
+      const stretchX = deltaW < -4 ? 0.972 : 1.03;
+      const stretchY = deltaW < -4 ? 1.034 : 0.964;
+      void liquidDeformControls.start({
+        scaleX: [1, stretchX, 1],
+        scaleY: [1, stretchY, 1],
+        transition: { duration: 0.38, ease: [0.22, 1, 0.36, 1] },
+      });
+    }
+  }, [
+    islandMode,
+    activeTab,
+    compactLyricIdx,
+    compactPillWidth,
+    isCompactLyricsArmed,
+    disableIslandMotion,
+    liquidDeformControls,
+  ]);
+
   const targetDims =
     islandMode === 'expanded'
       ? {
@@ -1059,6 +1212,8 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                 ? 262
                 : 244,
           y: 6,
+          scaleX: 1,
+          scaleY: 1,
           opacity: 1,
           borderTopLeftRadius: 26,
           borderTopRightRadius: 26,
@@ -1069,7 +1224,9 @@ export const DynamicIsland = React.memo(function DynamicIsland({
         ? {
             width: 336,
             height: 44,
-            y: 6,
+            y: pillOffsetY,
+            scaleX: pillScaleX,
+            scaleY: pillScaleY,
             opacity: 1,
             borderTopLeftRadius: 22,
             borderTopRightRadius: 22,
@@ -1080,7 +1237,9 @@ export const DynamicIsland = React.memo(function DynamicIsland({
           ? {
               width: compactPillWidth,
               height: compactPillHeight,
-              y: 6,
+              y: pillOffsetY,
+              scaleX: pillScaleX,
+              scaleY: pillScaleY,
               opacity: 1,
               borderTopLeftRadius: 20,
               borderTopRightRadius: 20,
@@ -1092,6 +1251,8 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                 width: pulse ? 108 : 80,
                 height: 4,
                 y: 0,
+                scaleX: 1,
+                scaleY: 1,
                 opacity: 1,
                 borderTopLeftRadius: 0,
                 borderTopRightRadius: 0,
@@ -1102,6 +1263,8 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                 width: 76,
                 height: 4,
                 y: -44,
+                scaleX: 1,
+                scaleY: 1,
                 opacity: 0,
                 borderTopLeftRadius: 0,
                 borderTopRightRadius: 0,
@@ -1161,183 +1324,232 @@ export const DynamicIsland = React.memo(function DynamicIsland({
 
   const isNonInteractive = islandMode === 'hidden' || (islandMode === 'tucked' && isElectron);
 
-  return (
-    <div
-      className="w-full h-full flex justify-center items-start select-none pointer-events-none relative"
-      style={{ background: 'transparent', border: 'none', outline: 'none' }}
-    >
-      {/* Click-outside backdrop inside 520x380 window when expanded */}
-      {expanded && (
-        <div
-          className="fixed inset-0 pointer-events-auto z-0"
-          onClick={collapseIsland}
-        />
-      )}
+  const sharedArtworkLayoutId = !disableIslandMotion ? 'island-shared-artwork' : undefined;
 
-      <motion.div
-        data-island-surface="true"
-        data-island-mode={islandMode}
-        data-target-width={targetDims.width}
-        data-target-height={targetDims.height}
-        initial={false}
-        animate={targetDims}
-        transition={disableIslandMotion ? { duration: 0 } : SHELL_SPRING}
-        onAnimationComplete={() => {
-          if (!expanded && !pointerInsideRef.current && !draggingRef.current) {
-            syncInteractive(false);
-          }
-        }}
-        onPointerEnter={() => {
-          if (browserPeekLeaveRef.current !== null) {
-            window.clearTimeout(browserPeekLeaveRef.current);
-            browserPeekLeaveRef.current = null;
-          }
-          if (!isElectron && islandMode === 'tucked') {
-            setBrowserPeeked(true);
-            return;
-          }
-          if (isHidden || isTucked) return;
-          pointerInsideRef.current = true;
-          syncInteractive(true);
-        }}
-        onPointerMove={() => {
-          if (isHidden || isTucked) return;
-          if (!pointerInsideRef.current) {
-            pointerInsideRef.current = true;
-            syncInteractive(true);
-          }
-        }}
-        onPointerLeave={() => {
-          if (!isElectron && browserPeeked && !expanded) {
-            browserPeekLeaveRef.current = window.setTimeout(() => {
-              browserPeekLeaveRef.current = null;
-              setBrowserPeeked(false);
-            }, 300);
-          }
-          pointerInsideRef.current = false;
-          syncInteractive();
-        }}
-        className={`relative z-10 overflow-hidden ${isNonInteractive ? 'pointer-events-none' : 'pointer-events-auto'}`}
-        style={islandMode === 'tucked' ? tuckedSurfaceStyle : glassSurfaceStyle}
+  return (
+    <MotionConfig reducedMotion={disableIslandMotion ? 'always' : 'never'}>
+      <div
+        className="w-full h-full flex justify-center items-start select-none pointer-events-none relative"
+        style={{ background: 'transparent', border: 'none', outline: 'none' }}
       >
-        {/* Top Apple Liquid Glass Fresnel rim highlight */}
-        {islandMode !== 'tucked' && islandMode !== 'hidden' && (
+        {/* Offscreen transient pixel sizer for active lyric phrase width measurement in WebView2 */}
+        <span
+          ref={lyricMeasureRef}
+          aria-hidden="true"
+          className="fixed -top-24 left-0 opacity-0 pointer-events-none whitespace-nowrap text-[12px] font-semibold tracking-tight"
+        />
+
+        {/* Click-outside backdrop inside 520x380 window when expanded */}
+        {expanded && (
           <div
-            className="absolute inset-x-0 top-0 h-[18px] pointer-events-none rounded-t-[inherit]"
-            style={{
-              background: isLight
-                ? 'linear-gradient(180deg, rgba(255,255,255,0.68) 0%, rgba(255,255,255,0) 100%)'
-                : 'linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0) 100%)',
-            }}
+            className="fixed inset-0 pointer-events-auto z-0"
+            onClick={collapseIsland}
           />
         )}
 
-        <AnimatePresence initial={false}>
-          {/* STATE 0: TUCKED TOP-EDGE HANDLE (4px flush at y=0, 100% click-through in Electron) */}
-          {islandMode === 'tucked' && (
-            <motion.div
-              key="tucked"
-              initial={{ opacity: 0, scale: 0.96 }}
-              animate={{
-                opacity: 1,
-                scale: 1,
-                pointerEvents: isElectron ? ('none' as const) : ('auto' as const),
-                transition: { duration: 0.14, ease: 'easeOut' },
-              }}
-              exit={{
-                opacity: 0,
-                scale: 0.94,
-                pointerEvents: 'none' as const,
-                transition: { duration: 0.11, ease: 'easeOut' },
-              }}
-              className="absolute inset-x-0 top-0 h-[4px] flex items-center justify-center px-2"
-            >
-              <span
-                className={`h-[2px] rounded-full transition-all duration-300 ${
-                  pulse ? 'w-14 animate-pulse' : isPlaying || pomodoro.running ? 'w-10' : 'w-8'
-                }`}
-                style={{ backgroundColor: tuckedBarAccent }}
+        <motion.div
+          animate={liquidDeformControls}
+          style={{ transformOrigin: 'top center' }}
+          className="relative z-10 flex justify-center pointer-events-none"
+        >
+          <motion.div
+            data-island-surface="true"
+            data-island-mode={islandMode}
+            data-target-width={targetDims.width}
+            data-target-height={targetDims.height}
+            initial={false}
+            animate={targetDims}
+            transition={disableIslandMotion ? { duration: 0 } : SHELL_SPRING}
+            style={{
+              ...(islandMode === 'tucked' ? tuckedSurfaceStyle : glassSurfaceStyle),
+              transformOrigin: 'top center',
+            }}
+            onAnimationComplete={() => {
+              if (!expanded && !pointerInsideRef.current && !draggingRef.current) {
+                syncInteractive(false);
+              }
+            }}
+            onPointerEnter={() => {
+              if (browserPeekLeaveRef.current !== null) {
+                window.clearTimeout(browserPeekLeaveRef.current);
+                browserPeekLeaveRef.current = null;
+              }
+              if (!isElectron && islandMode === 'tucked') {
+                setBrowserPeeked(true);
+                return;
+              }
+              if (isHidden || isTucked) return;
+              pointerInsideRef.current = true;
+              setPillHovered(true);
+              syncInteractive(true);
+            }}
+            onPointerMove={() => {
+              if (isHidden || isTucked) return;
+              if (!pointerInsideRef.current) {
+                pointerInsideRef.current = true;
+                setPillHovered(true);
+                syncInteractive(true);
+              }
+            }}
+            onPointerDown={() => {
+              if (islandMode === 'compact' || islandMode === 'pulse') {
+                setPillPressed(true);
+              }
+            }}
+            onPointerUp={() => {
+              setPillPressed(false);
+            }}
+            onPointerCancel={() => {
+              setPillPressed(false);
+            }}
+            onPointerLeave={() => {
+              setPillHovered(false);
+              setPillPressed(false);
+              if (!isElectron && browserPeeked && !expanded) {
+                browserPeekLeaveRef.current = window.setTimeout(() => {
+                  browserPeekLeaveRef.current = null;
+                  setBrowserPeeked(false);
+                }, 300);
+              }
+              pointerInsideRef.current = false;
+              syncInteractive();
+            }}
+            className={`relative z-10 overflow-hidden ${isNonInteractive ? 'pointer-events-none' : 'pointer-events-auto'}`}
+          >
+            {/* Top Apple Liquid Glass Fresnel rim highlight */}
+            {islandMode !== 'tucked' && islandMode !== 'hidden' && (
+              <div
+                className="absolute inset-x-0 top-0 h-[18px] pointer-events-none rounded-t-[inherit] transition-opacity duration-200"
+                style={{
+                  opacity: pillHovered && isPillState ? 1 : 0.85,
+                  background: isLight
+                    ? 'linear-gradient(180deg, rgba(255,255,255,0.78) 0%, rgba(255,255,255,0) 100%)'
+                    : 'linear-gradient(180deg, rgba(255,255,255,0.28) 0%, rgba(255,255,255,0) 100%)',
+                }}
               />
-            </motion.div>
-          )}
+            )}
 
-          {/* STATE 1: COMPACT PILL (~232x38px) */}
-          {islandMode === 'compact' && (
-            <motion.button
-              key="compact"
-              type="button"
-              onClick={() => {
-                setActiveTab(isPlaying ? 'music' : pomodoro.running ? 'focus' : 'music');
-                setExpanded(true);
-              }}
-              initial={{ opacity: 0, scale: 0.96 }}
-              animate={{
-                opacity: 1,
-                scale: 1,
-                pointerEvents: 'auto' as const,
-                transition: { duration: 0.15, ease: 'easeOut' },
-              }}
-              exit={{
-                opacity: 0,
-                scale: 0.94,
-                pointerEvents: 'none' as const,
-                transition: { duration: 0.11, ease: 'easeOut' },
-              }}
-              className="absolute inset-x-0 top-0 h-full px-3 flex items-center justify-between gap-2 cursor-pointer focus:outline-none z-10"
-            >
-              {isPlaying && media?.title ? (
-                <>
-                  <div
-                    className="relative w-6 h-6 rounded-full flex-shrink-0"
-                    style={{
-                      boxShadow: !disableIslandMotion
-                        ? `0 0 0 1.5px ${rgba(accentRgb, isLight ? 0.30 : 0.42)}, 0 0 10px ${rgba(accentRgb, isLight ? 0.28 : 0.44)}`
-                        : undefined,
-                    }}
-                  >
-                    <div className="w-full h-full rounded-full overflow-hidden border border-white/30 shadow-sm">
-                      {media.thumbnailBase64 ? (
-                        <img
-                          src={media.thumbnailBase64}
-                          alt={media.title}
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        <div className="w-full h-full flex items-center justify-center bg-emerald-500/40">
-                          <Music2 className="w-3 h-3" />
+            <AnimatePresence initial={false} mode="popLayout">
+              {/* STATE 0: TUCKED TOP-EDGE HANDLE (4px flush at y=0, 100% click-through in Electron) */}
+              {islandMode === 'tucked' && (
+                <motion.div
+                  key="tucked"
+                  initial={disableIslandMotion ? false : { opacity: 0, scaleX: 0.72 }}
+                  animate={{
+                    opacity: 1,
+                    scaleX: 1,
+                    pointerEvents: isElectron ? ('none' as const) : ('auto' as const),
+                    transition: disableIslandMotion ? { duration: 0 } : CONTINUUM_STAGE_SPRING,
+                  }}
+                  exit={{
+                    opacity: 0,
+                    scaleX: 1.18,
+                    pointerEvents: 'none' as const,
+                    transition: { duration: 0.14, ease: [0.32, 0.72, 0, 1] },
+                  }}
+                  className="absolute inset-x-0 top-0 h-[4px] flex items-center justify-center px-2"
+                >
+                  <span
+                    className={`h-[2px] rounded-full transition-all duration-300 ${
+                      pulse ? 'w-14 animate-pulse' : isPlaying || pomodoro.running ? 'w-10' : 'w-8'
+                    }`}
+                    style={{ backgroundColor: tuckedBarAccent }}
+                  />
+                </motion.div>
+              )}
+
+              {/* STATE 1: COMPACT PILL (~232..448x38..40px) */}
+              {islandMode === 'compact' && (
+                <motion.button
+                  key="compact"
+                  type="button"
+                  onClick={() => {
+                    setPillPressed(false);
+                    setActiveTab(isPlaying ? 'music' : pomodoro.running ? 'focus' : 'music');
+                    setExpanded(true);
+                  }}
+                  initial={
+                    disableIslandMotion
+                      ? false
+                      : { opacity: 0, scale: 0.86, y: -8, filter: 'blur(7px)' }
+                  }
+                  animate={{
+                    opacity: 1,
+                    scale: 1,
+                    y: 0,
+                    filter: 'blur(0px)',
+                    pointerEvents: 'auto' as const,
+                    transition: disableIslandMotion ? { duration: 0 } : CONTINUUM_STAGE_SPRING,
+                  }}
+                  exit={
+                    disableIslandMotion
+                      ? { opacity: 0, pointerEvents: 'none' as const, transition: { duration: 0 } }
+                      : {
+                          opacity: 0,
+                          scale: 0.88,
+                          y: 6,
+                          filter: 'blur(7px)',
+                          pointerEvents: 'none' as const,
+                          transition: { duration: 0.18, ease: [0.32, 0.72, 0, 1] },
+                        }
+                  }
+                  className="absolute inset-x-0 top-0 h-full px-3 flex items-center justify-between gap-2 cursor-pointer focus:outline-none z-10"
+                >
+                  {isPlaying && media?.title ? (
+                    <>
+                      <motion.div
+                        layoutId={sharedArtworkLayoutId}
+                        transition={SHELL_SPRING}
+                        className="relative w-6 h-6 rounded-full flex-shrink-0"
+                        style={{
+                          boxShadow: !disableIslandMotion
+                            ? `0 0 0 1.5px ${rgba(accentRgb, isLight ? 0.30 : 0.42)}, 0 0 10px ${rgba(accentRgb, isLight ? 0.28 : 0.44)}`
+                            : undefined,
+                        }}
+                      >
+                        <div className="w-full h-full rounded-full overflow-hidden border border-white/30 shadow-sm">
+                          {media.thumbnailBase64 ? (
+                            <img
+                              src={media.thumbnailBase64}
+                              alt={media.title}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <div className="w-full h-full flex items-center justify-center bg-emerald-500/40">
+                              <Music2 className="w-3 h-3" />
+                            </div>
+                          )}
                         </div>
+                      </motion.div>
+                      <CompactIslandLyricTicker
+                        media={media}
+                        lines={lyricsLines}
+                        activeIdx={compactLyricIdx}
+                        lyricText={compactLyricText}
+                        lyricsArmed={isCompactLyricsArmed}
+                        isPlaying={Boolean(isPlaying)}
+                        disableMotion={disableCompactTickerMotion}
+                        isMaxWidthPill={compactPillWidth >= COMPACT_LYRIC_MAX_WIDTH}
+                        accentRgb={accentRgb}
+                        isLight={isLight}
+                      />
+                      {isEcoUltraLight && (
+                        <span
+                          title="Chế độ Siêu nhẹ (Eco)"
+                          className="w-4 h-4 rounded-full bg-emerald-500/18 text-emerald-400 flex items-center justify-center flex-shrink-0"
+                        >
+                          <Leaf className="w-2.5 h-2.5" />
+                        </span>
                       )}
-                    </div>
-                  </div>
-                  <CompactIslandLyricTicker
-                    media={media}
-                    lines={lyricsLines}
-                    activeIdx={compactLyricIdx}
-                    lyricText={compactLyricText}
-                    lyricsArmed={isCompactLyricsArmed}
-                    isPlaying={Boolean(isPlaying)}
-                    disableMotion={disableIslandMotion}
-                    isMaxWidthPill={compactPillWidth >= COMPACT_LYRIC_MAX_WIDTH}
-                    accentRgb={accentRgb}
-                    isLight={isLight}
-                  />
-                  {isEcoUltraLight && (
-                    <span
-                      title="Chế độ Siêu nhẹ (Eco)"
-                      className="w-4 h-4 rounded-full bg-emerald-500/18 text-emerald-400 flex items-center justify-center flex-shrink-0"
-                    >
-                      <Leaf className="w-2.5 h-2.5" />
-                    </span>
-                  )}
-                  <MiniAudioBars
-                    bands={audio && 'bands' in audio ? audio.bands : undefined}
-                    subscribeAudio={subscribeAudio}
-                    accentColor={ambientColor}
-                    isLight={isLight}
-                    frozen={disableIslandMotion}
-                  />
-                </>
-              ) : pomodoro.running ? (
+                      <MiniAudioBars
+                        bands={audio && 'bands' in audio ? audio.bands : undefined}
+                        subscribeAudio={subscribeAudio}
+                        accentColor={ambientColor}
+                        isLight={isLight}
+                        frozen={disableCompactTickerMotion}
+                      />
+                    </>
+                  ) : pomodoro.running ? (
                 <>
                   <div className="flex items-center gap-2 min-w-0">
                     <svg width="20" height="20" viewBox="0 0 20 20" className="-rotate-90 flex-shrink-0">
@@ -1410,95 +1622,139 @@ export const DynamicIsland = React.memo(function DynamicIsland({
             </motion.button>
           )}
 
-          {/* STATE 2: LIVE ACTIVITY PULSE (~336x44px, auto-dismiss) */}
-          {islandMode === 'pulse' && pulse && (
-            <motion.button
-              key={`pulse-${pulse.id}`}
-              type="button"
-              onClick={() => {
-                setPulse(null);
-                setActiveTab(pulse.tab);
-                setExpanded(true);
-              }}
-              initial={{ opacity: 0, scale: 0.96 }}
-              animate={{
-                opacity: 1,
-                scale: 1,
-                pointerEvents: 'auto' as const,
-                transition: { duration: 0.16, ease: 'easeOut' },
-              }}
-              exit={{
-                opacity: 0,
-                scale: 0.94,
-                pointerEvents: 'none' as const,
-                transition: { duration: 0.11, ease: 'easeOut' },
-              }}
-              className="absolute inset-x-0 top-0 h-[44px] px-3.5 flex items-center justify-between gap-2.5 cursor-pointer focus:outline-none z-10"
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div
-                  className={`w-7 h-7 rounded-full flex items-center justify-center flex-shrink-0 ${
-                    pulse.kind === 'track' || pulse.kind === 'eco'
-                      ? 'bg-emerald-500/20 text-emerald-400'
-                      : pulse.kind === 'pomodoro' || pulse.kind === 'taskbar'
-                        ? 'bg-amber-500/20 text-amber-400'
-                        : pulse.kind === 'power' || pulse.kind === 'studio' || pulse.kind === 'info'
-                          ? 'bg-sky-500/20 text-sky-400'
-                          : pulse.kind === 'scene'
-                            ? 'bg-violet-500/20 text-violet-400'
-                            : 'bg-rose-500/20 text-rose-400'
-                  }`}
+              {/* STATE 2: LIVE ACTIVITY PULSE (~336x44px, auto-dismiss) */}
+              {islandMode === 'pulse' && pulse && (
+                <motion.button
+                  key={`pulse-${pulse.id}`}
+                  type="button"
+                  onClick={() => {
+                    setPillPressed(false);
+                    setPulse(null);
+                    setActiveTab(pulse.tab);
+                    setExpanded(true);
+                  }}
+                  initial={
+                    disableIslandMotion
+                      ? false
+                      : { opacity: 0, scale: 0.86, y: -8, filter: 'blur(7px)' }
+                  }
+                  animate={{
+                    opacity: 1,
+                    scale: 1,
+                    y: 0,
+                    filter: 'blur(0px)',
+                    pointerEvents: 'auto' as const,
+                    transition: disableIslandMotion ? { duration: 0 } : CONTINUUM_STAGE_SPRING,
+                  }}
+                  exit={
+                    disableIslandMotion
+                      ? { opacity: 0, pointerEvents: 'none' as const, transition: { duration: 0 } }
+                      : {
+                          opacity: 0,
+                          scale: 0.88,
+                          y: -6,
+                          filter: 'blur(6px)',
+                          pointerEvents: 'none' as const,
+                          transition: { duration: 0.18, ease: [0.32, 0.72, 0, 1] },
+                        }
+                  }
+                  className="absolute inset-x-0 top-0 h-[44px] px-3.5 flex items-center justify-between gap-2.5 cursor-pointer focus:outline-none z-10"
                 >
-                  {pulse.kind === 'track' && <Music2 className="w-3.5 h-3.5" />}
-                  {pulse.kind === 'pomodoro' && <CheckCircle2 className="w-3.5 h-3.5" />}
-                  {pulse.kind === 'power' && <Zap className="w-3.5 h-3.5" />}
-                  {pulse.kind === 'spike' && <Cpu className="w-3.5 h-3.5" />}
-                  {pulse.kind === 'scene' && <Sparkles className="w-3.5 h-3.5" />}
-                  {pulse.kind === 'eco' && <Leaf className="w-3.5 h-3.5" />}
-                  {pulse.kind === 'studio' && <Layers className="w-3.5 h-3.5" />}
-                  {pulse.kind === 'taskbar' && <RotateCcw className="w-3.5 h-3.5" />}
-                  {pulse.kind === 'info' && <Sparkles className="w-3.5 h-3.5" />}
-                </div>
-                <div className="text-left min-w-0">
-                  <div className="text-[12px] font-semibold truncate leading-tight">
-                    {pulse.title}
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {pulse.kind === 'track' && media?.thumbnailBase64 ? (
+                      <motion.div
+                        layoutId={sharedArtworkLayoutId}
+                        transition={SHELL_SPRING}
+                        className="w-7 h-7 rounded-full overflow-hidden border border-white/30 shadow-sm flex-shrink-0"
+                      >
+                        <img
+                          src={media.thumbnailBase64}
+                          alt={pulse.title}
+                          className="w-full h-full object-cover"
+                        />
+                      </motion.div>
+                    ) : (
+                      <div
+                        className={`w-7 h-7 rounded-full flex items-center justify-center flex-shrink-0 ${
+                          pulse.kind === 'track' || pulse.kind === 'eco'
+                            ? 'bg-emerald-500/20 text-emerald-400'
+                            : pulse.kind === 'pomodoro' || pulse.kind === 'taskbar'
+                              ? 'bg-amber-500/20 text-amber-400'
+                              : pulse.kind === 'power' || pulse.kind === 'studio' || pulse.kind === 'info'
+                                ? 'bg-sky-500/20 text-sky-400'
+                                : pulse.kind === 'scene'
+                                  ? 'bg-violet-500/20 text-violet-400'
+                                  : 'bg-rose-500/20 text-rose-400'
+                        }`}
+                      >
+                        {pulse.kind === 'track' && <Music2 className="w-3.5 h-3.5" />}
+                        {pulse.kind === 'pomodoro' && <CheckCircle2 className="w-3.5 h-3.5" />}
+                        {pulse.kind === 'power' && <Zap className="w-3.5 h-3.5" />}
+                        {pulse.kind === 'spike' && <Cpu className="w-3.5 h-3.5" />}
+                        {pulse.kind === 'scene' && <Sparkles className="w-3.5 h-3.5" />}
+                        {pulse.kind === 'eco' && <Leaf className="w-3.5 h-3.5" />}
+                        {pulse.kind === 'studio' && <Layers className="w-3.5 h-3.5" />}
+                        {pulse.kind === 'taskbar' && <RotateCcw className="w-3.5 h-3.5" />}
+                        {pulse.kind === 'info' && <Sparkles className="w-3.5 h-3.5" />}
+                      </div>
+                    )}
+                    <div className="text-left min-w-0">
+                      <div className="text-[12px] font-semibold truncate leading-tight">
+                        {pulse.title}
+                      </div>
+                      <div className={`text-[10.5px] truncate leading-tight ${textMuted}`}>
+                        {pulse.subtitle}
+                      </div>
+                    </div>
                   </div>
-                  <div className={`text-[10.5px] truncate leading-tight ${textMuted}`}>
-                    {pulse.subtitle}
-                  </div>
-                </div>
-              </div>
 
-              <span
-                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border flex-shrink-0 ${pillBtn}`}
-              >
-                Mở
-              </span>
-            </motion.button>
-          )}
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border flex-shrink-0 ${pillBtn}`}
+                  >
+                    Mở
+                  </span>
+                </motion.button>
+              )}
 
-          {/* STATE 3: EXPANDED ISLAND (centered fixed 460px width so text never squishes while collapsing) */}
-          {islandMode === 'expanded' && (
-            <motion.div
-              key="expanded"
-              initial={{ opacity: 0, scale: 0.96, x: '-50%' }}
-              animate={{
-                opacity: 1,
-                scale: 1,
-                x: '-50%',
-                pointerEvents: 'auto' as const,
-                transition: { duration: 0.16, ease: 'easeOut' },
-              }}
-              exit={{
-                opacity: 0,
-                scale: 0.94,
-                x: '-50%',
-                pointerEvents: 'none' as const,
-                transition: { duration: 0.11, ease: 'easeOut' },
-              }}
-              style={{ left: '50%' }}
-              className="absolute top-0 w-[460px] flex flex-col z-10"
-            >
+              {/* STATE 3: EXPANDED ISLAND (centered fixed 460px width so text never squishes while collapsing) */}
+              {islandMode === 'expanded' && (
+                <motion.div
+                  key="expanded"
+                  initial={
+                    disableIslandMotion
+                      ? false
+                      : { opacity: 0, scale: 0.84, y: -14, x: '-50%', filter: 'blur(9px)' }
+                  }
+                  animate={{
+                    opacity: 1,
+                    scale: 1,
+                    y: 0,
+                    x: '-50%',
+                    filter: 'blur(0px)',
+                    pointerEvents: 'auto' as const,
+                    transition: disableIslandMotion ? { duration: 0 } : CONTINUUM_STAGE_SPRING,
+                  }}
+                  exit={
+                    disableIslandMotion
+                      ? {
+                          opacity: 0,
+                          x: '-50%',
+                          pointerEvents: 'none' as const,
+                          transition: { duration: 0 },
+                        }
+                      : {
+                          opacity: 0,
+                          scale: 0.78,
+                          y: -20,
+                          x: '-50%',
+                          filter: 'blur(8px)',
+                          pointerEvents: 'none' as const,
+                          transition: { duration: 0.2, ease: [0.32, 0.72, 0, 1] },
+                        }
+                  }
+                  style={{ left: '50%' }}
+                  className="absolute top-0 w-[460px] flex flex-col z-10"
+                >
               {/* Top Glass Tab Bar */}
               <div className="px-3 pt-2.5 pb-1.5 flex items-center justify-between gap-2">
                 <div
@@ -1572,98 +1828,126 @@ export const DynamicIsland = React.memo(function DynamicIsland({
               </div>
 
               {/* Tab Body */}
-              <div className="px-3.5 pb-3 pt-0.5">
-                {/* TAB 1: MUSIC */}
-                {activeTab === 'music' && (
-                  <div className="flex flex-col gap-2">
-                    {!hasTrack ? (
-                      <div className="h-[174px] flex flex-col items-center justify-center text-center gap-2">
-                        <Music2 className="w-7 h-7 opacity-60" />
-                        <p className={`text-[12.5px] font-semibold ${textSecondary}`}>
-                          Spotify hiện chưa phát nhạc
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() => window.liquidAPI?.openSpotify?.()}
-                          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-[11.5px] font-semibold cursor-pointer ${pillBtn}`}
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                          <span>Mở Spotify</span>
-                        </button>
-                      </div>
-                    ) : (
-                      <>
-                        <div className="flex items-center gap-3 min-w-0">
-                          <AlbumArtwork
-                            thumbnailBase64={media?.thumbnailBase64 ?? null}
-                            title={media?.title ?? 'Spotify'}
-                            isPlaying={Boolean(isPlaying)}
-                            animateSpin={Boolean(isPlaying) && !runtime?.frozen && !isEcoUltraLight}
-                            mode={artMode}
-                            onToggleMode={() => setArtMode((m) => (m === 'card' ? 'vinyl' : 'card'))}
-                            size={50}
-                            accentRgb={accentRgb}
-                            theme={theme}
-                          />
-                          <div className="flex-1 min-w-0">
-                            <MarqueeTitle
-                              text={media?.title || 'Không rõ bài hát'}
-                              active={Boolean(isPlaying) && !runtime?.frozen && !isEcoUltraLight}
-                              className="text-[13.5px] font-semibold leading-tight"
-                            />
-                            <p className={`text-[11.5px] truncate ${textSecondary}`}>
-                              {media?.artist || 'Nghệ sĩ chưa rõ'}
-                              {media?.album ? ` · ${media.album}` : ''}
+              <div className="px-3.5 pb-3 pt-0.5 relative">
+                <AnimatePresence mode="popLayout" initial={false}>
+                  <motion.div
+                    key={activeTab}
+                    initial={
+                      disableIslandMotion
+                        ? false
+                        : { opacity: 0, y: 7, scale: 0.975, filter: 'blur(5px)' }
+                    }
+                    animate={{ opacity: 1, y: 0, scale: 1, filter: 'blur(0px)' }}
+                    exit={
+                      disableIslandMotion
+                        ? { opacity: 0, transition: { duration: 0 } }
+                        : {
+                            opacity: 0,
+                            y: -7,
+                            scale: 0.975,
+                            filter: 'blur(5px)',
+                            transition: { duration: 0.14, ease: [0.32, 0.72, 0, 1] },
+                          }
+                    }
+                    transition={disableIslandMotion ? { duration: 0 } : CONTINUUM_STAGE_SPRING}
+                  >
+                    {/* TAB 1: MUSIC */}
+                    {activeTab === 'music' && (
+                      <div className="flex flex-col gap-2">
+                        {!hasTrack ? (
+                          <div className="h-[174px] flex flex-col items-center justify-center text-center gap-2">
+                            <Music2 className="w-7 h-7 opacity-60" />
+                            <p className={`text-[12.5px] font-semibold ${textSecondary}`}>
+                              Spotify hiện chưa phát nhạc
                             </p>
+                            <button
+                              type="button"
+                              onClick={() => window.liquidAPI?.openSpotify?.()}
+                              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-[11.5px] font-semibold cursor-pointer ${pillBtn}`}
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              <span>Mở Spotify</span>
+                            </button>
                           </div>
-                          <motion.button
-                            type="button"
-                            whileHover={!disableIslandMotion ? { scale: 1.05, y: -0.5 } : undefined}
-                            whileTap={!disableIslandMotion ? { scale: 0.93 } : undefined}
-                            transition={{ type: 'spring', stiffness: 460, damping: 26, mass: 0.6 }}
-                            onClick={() =>
-                              setMusicVisualMode((prev) => (prev === 'lyrics' ? 'wave' : 'lyrics'))
-                            }
-                            className={`px-2.5 py-0.5 rounded-full border text-[10px] font-semibold cursor-pointer flex-shrink-0 transition-colors ${pillBtn}`}
-                            title={
-                              musicVisualMode === 'lyrics'
-                                ? 'Chuyển sang sóng âm'
-                                : 'Chuyển sang lời bài hát'
-                            }
-                          >
-                            {musicVisualMode === 'lyrics' ? 'Lời nhạc' : 'Sóng âm'}
-                          </motion.button>
-                        </div>
-
-                        {showExpandedLyrics ? (
-                          <SyncedLyricsView
-                            media={media}
-                            variant="island"
-                            lines={lyricsLines}
-                            synced={Boolean(lyricsPayload?.synced)}
-                            instrumental={Boolean(lyricsPayload?.instrumental)}
-                            loading={lyricsLoading}
-                            positionSec={displayPosSec}
-                            isPlaying={Boolean(isPlaying)}
-                            animate={!runtime?.frozen && !isEcoUltraLight}
-                            accentColor={ambientColor}
-                            theme={theme}
-                            height={50}
-                            onSeek={(sec) => onMediaAction('seek', Number(sec.toFixed(2)))}
-                          />
                         ) : (
-                          <AudioSpectrumCanvas
-                            bands={audio && 'bands' in audio ? audio.bands : undefined}
-                            subscribeAudio={subscribeAudio}
-                            isPlaying={Boolean(isPlaying)}
-                            frozen={Boolean(runtime?.frozen) || isEcoUltraLight}
-                            accentColor={ambientColor}
-                            theme={theme}
-                            height={34}
-                            barCount={16}
-                            mirror
-                          />
-                        )}
+                          <>
+                            <div className="flex items-center gap-3 min-w-0">
+                              <motion.div
+                                layoutId={sharedArtworkLayoutId}
+                                transition={SHELL_SPRING}
+                                className="flex-shrink-0"
+                              >
+                                <AlbumArtwork
+                                  thumbnailBase64={media?.thumbnailBase64 ?? null}
+                                  title={media?.title ?? 'Spotify'}
+                                  isPlaying={Boolean(isPlaying)}
+                                  animateSpin={Boolean(isPlaying) && !disableIslandMotion}
+                                  mode={artMode}
+                                  onToggleMode={() => setArtMode((m) => (m === 'card' ? 'vinyl' : 'card'))}
+                                  size={50}
+                                  accentRgb={accentRgb}
+                                  theme={theme}
+                                />
+                              </motion.div>
+                              <div className="flex-1 min-w-0">
+                                <MarqueeTitle
+                                  text={media?.title || 'Không rõ bài hát'}
+                                  active={Boolean(isPlaying) && !disableIslandMotion}
+                                  className="text-[13.5px] font-semibold leading-tight"
+                                />
+                                <p className={`text-[11.5px] truncate ${textSecondary}`}>
+                                  {media?.artist || 'Nghệ sĩ chưa rõ'}
+                                  {media?.album ? ` · ${media.album}` : ''}
+                                </p>
+                              </div>
+                              <motion.button
+                                type="button"
+                                whileHover={!disableIslandMotion ? { scale: 1.05, y: -0.5 } : undefined}
+                                whileTap={!disableIslandMotion ? { scale: 0.93 } : undefined}
+                                transition={{ type: 'spring', stiffness: 460, damping: 26, mass: 0.6 }}
+                                onClick={() =>
+                                  setMusicVisualMode((prev) => (prev === 'lyrics' ? 'wave' : 'lyrics'))
+                                }
+                                className={`px-2.5 py-0.5 rounded-full border text-[10px] font-semibold cursor-pointer flex-shrink-0 transition-colors ${pillBtn}`}
+                                title={
+                                  musicVisualMode === 'lyrics'
+                                    ? 'Chuyển sang sóng âm'
+                                    : 'Chuyển sang lời bài hát'
+                                }
+                              >
+                                {musicVisualMode === 'lyrics' ? 'Lời nhạc' : 'Sóng âm'}
+                              </motion.button>
+                            </div>
+
+                            {showExpandedLyrics ? (
+                              <SyncedLyricsView
+                                media={media}
+                                variant="island"
+                                lines={lyricsLines}
+                                synced={Boolean(lyricsPayload?.synced)}
+                                instrumental={Boolean(lyricsPayload?.instrumental)}
+                                loading={lyricsLoading}
+                                positionSec={displayPosSec}
+                                isPlaying={Boolean(isPlaying)}
+                                animate={!disableIslandMotion}
+                                accentColor={ambientColor}
+                                theme={theme}
+                                height={50}
+                                onSeek={(sec) => onMediaAction('seek', Number(sec.toFixed(2)))}
+                              />
+                            ) : (
+                              <AudioSpectrumCanvas
+                                bands={audio && 'bands' in audio ? audio.bands : undefined}
+                                subscribeAudio={subscribeAudio}
+                                isPlaying={Boolean(isPlaying)}
+                                frozen={disableIslandMotion}
+                                accentColor={ambientColor}
+                                theme={theme}
+                                height={34}
+                                barCount={16}
+                                mirror
+                              />
+                            )}
 
                         {/* Seek bar */}
                         <div className="flex items-center gap-2">
@@ -2075,11 +2359,15 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                     onToggleEco={onToggleEco}
                   />
                 )}
+                  </motion.div>
+                </AnimatePresence>
               </div>
-            </motion.div>
-          )}
-        </AnimatePresence>
-      </motion.div>
-    </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </motion.div>
+        </motion.div>
+      </div>
+    </MotionConfig>
   );
 });

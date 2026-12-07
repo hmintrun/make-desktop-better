@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
+import { AnimatePresence, MotionConfig, motion } from 'framer-motion';
 import { Music2 } from 'lucide-react';
 import type { LyricLine, MediaState, ResolvedTheme } from '../../lib/types';
 import { interpolateMediaPosition } from '../../lib/formatters';
@@ -802,33 +802,35 @@ export const SyncedLyricsView = React.memo(function SyncedLyricsView({
     });
 
   return (
-    <div
-      data-no-drag="true"
-      data-theme={theme}
-      data-variant={variant}
-      className={`w-full ${shellRadiusPad} border select-none overflow-hidden relative ${className}`}
-      style={{ height, background: surfaceBg, borderColor: borderCol }}
-    >
-      {/* Subtle filter-free ambient vocal aura behind the active focal line */}
-      {!showInterlude && (
-        <div
-          aria-hidden="true"
-          className="absolute inset-x-2 top-1/2 -translate-y-1/2 h-5 rounded-full pointer-events-none"
-          style={{
-            background: `radial-gradient(ellipse at 18% 50%, rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${
-              isLight ? 0.14 : 0.22
-            }) 0%, transparent 72%)`,
-          }}
-        />
-      )}
-
-      <div className="liquid-lyrics-stage relative w-full h-full overflow-hidden">
-        {animate ? (
-          <AnimatePresence initial={false}>{renderStageEntries()}</AnimatePresence>
-        ) : (
-          renderStageEntries()
+    <MotionConfig reducedMotion={animate ? 'never' : 'always'}>
+      <div
+        data-no-drag="true"
+        data-theme={theme}
+        data-variant={variant}
+        className={`w-full ${shellRadiusPad} border select-none overflow-hidden relative ${className}`}
+        style={{ height, background: surfaceBg, borderColor: borderCol }}
+      >
+        {/* Subtle filter-free ambient vocal aura behind the active focal line */}
+        {!showInterlude && (
+          <div
+            aria-hidden="true"
+            className="absolute inset-x-2 top-1/2 -translate-y-1/2 h-5 rounded-full pointer-events-none"
+            style={{
+              background: `radial-gradient(ellipse at 18% 50%, rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${
+                isLight ? 0.14 : 0.22
+              }) 0%, transparent 72%)`,
+            }}
+          />
         )}
+
+        <div className="liquid-lyrics-stage relative w-full h-full overflow-hidden">
+          {animate ? (
+            <AnimatePresence initial={false}>{renderStageEntries()}</AnimatePresence>
+          ) : (
+            renderStageEntries()
+          )}
+        </div>
       </div>
-    </div>
+    </MotionConfig>
   );
 });

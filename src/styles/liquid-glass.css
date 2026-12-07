@@ -305,14 +305,6 @@
     opacity: 0.56;
     transform: scale(0.88);
   }
-
-  @media (prefers-reduced-motion: reduce) {
-    .liquid-interlude-dot {
-      animation: none;
-      opacity: 0.68;
-      transform: none;
-    }
-  }
 }
 
 @layer utilities {
