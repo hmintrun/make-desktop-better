@@ -639,16 +639,15 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
       Boolean(lyricsPayload?.instrumental) ||
       (lyricsPayload?.lines.length ?? 0) > 0);
 
-  // Lightweight progress timer while playing (250ms when synced lyrics active, paused when frozen)
+  // Lightweight 500ms progress timer while playing (SyncedLyricsView drives exact line cues & 60fps sweep internally)
   useEffect(() => {
     setNowMs(Date.now());
     if (!isPlaying || frozen) return;
-    const intervalMs = showLyricsStrip ? 250 : 500;
     const id = window.setInterval(() => {
       setNowMs(Date.now());
-    }, intervalMs);
+    }, 500);
     return () => window.clearInterval(id);
-  }, [isPlaying, frozen, showLyricsStrip, media?.positionSec, media?.updatedAt, media?.title]);
+  }, [isPlaying, frozen, media?.positionSec, media?.updatedAt, media?.title]);
 
   const durationSec = Math.max(0, media?.durationSec ?? 0);
   const interpolatedSec = interpolateMediaPosition(media, nowMs);
@@ -803,7 +802,7 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
   }
 
   return (
-    <div className="w-full h-full px-4 py-3.5 flex flex-col justify-between select-none box-border overflow-hidden">
+    <div className="w-full h-full px-4 py-3 flex flex-col justify-between select-none box-border overflow-hidden">
       {/* Row 1: Artwork + Metadata */}
       <div className="flex items-center gap-3 min-w-0">
         <AlbumArtwork
@@ -813,7 +812,7 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
           animateSpin={animationsAllowed && Boolean(isPlaying)}
           mode={artMode}
           onToggleMode={() => setArtMode((m) => (m === 'card' ? 'vinyl' : 'card'))}
-          size={66}
+          size={64}
           accentRgb={accentRgb}
           theme={theme}
         />
@@ -865,17 +864,18 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
           </p>
 
           {media?.album ? (
-            <p className={`text-[10.5px] truncate leading-tight mt-0.5 ${textMuted}`}>
+            <p className={`text-[10.5px] truncate leading-tight ${textMuted}`}>
               {media.album}
             </p>
           ) : null}
         </div>
       </div>
 
-      {/* Row 2: Synced Lyrics Strip (with automatic or manual 16-band Audio Spectrum fallback) */}
-      <div className="my-0.5">
+      {/* Row 2: Synced Lyrics Stage (with automatic or manual 16-band Audio Spectrum fallback) */}
+      <div>
         {showLyricsStrip ? (
           <SyncedLyricsView
+            media={media}
             lines={lyricsPayload?.lines ?? []}
             synced={Boolean(lyricsPayload?.synced)}
             instrumental={Boolean(lyricsPayload?.instrumental)}
@@ -885,7 +885,8 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
             animate={animationsAllowed}
             accentColor={ambientColor}
             theme={theme}
-            height={42}
+            height={52}
+            variant="widget"
             onSeek={(sec) => onMediaAction('seek', Number(sec.toFixed(2)))}
           />
         ) : (
@@ -904,7 +905,7 @@ export const SpotifyWidget = React.memo(function SpotifyWidget({
       </div>
 
       {/* Row 3: Smooth Seek Bar + Timestamps */}
-      <div className="space-y-1">
+      <div className="space-y-0.5">
         <div
           ref={seekTrackRef}
           role="slider"
