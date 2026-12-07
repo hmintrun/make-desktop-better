@@ -1,4 +1,4 @@
-use crate::models::{LyricLine, LyricsPayload, LyricsQuery};
+use crate::models::{LyricLine, LyricWord, LyricsPayload, LyricsQuery};
 use lru::LruCache;
 use reqwest::{Client, Url};
 use serde::Deserialize;
@@ -189,6 +189,15 @@ pub fn clean_track_metadata(
     (final_title, clean_artist, split_pair)
 }
 
+fn normalize_spaces(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn round_adjusted_time(raw_sec: f64, offset_sec: f64) -> f64 {
+    let adjusted = (raw_sec - offset_sec).max(0.0);
+    (adjusted * 100.0).round() / 100.0
+}
+
 fn strip_inline_word_tags(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
@@ -197,9 +206,11 @@ fn strip_inline_word_tags(text: &str) -> String {
         if chars[i] == '<' {
             if let Some(end) = chars[i + 1..].iter().position(|&c| c == '>') {
                 let inner: String = chars[i + 1..i + 1 + end].iter().collect();
-                if inner
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || c == ':' || c == '.')
+                if parse_time_tag(&inner).is_some()
+                    || (!inner.is_empty()
+                        && inner
+                            .chars()
+                            .all(|c| c.is_ascii_digit() || c == ':' || c == '.'))
                 {
                     i += end + 2;
                     continue;
@@ -209,7 +220,70 @@ fn strip_inline_word_tags(text: &str) -> String {
         out.push(chars[i]);
         i += 1;
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    normalize_spaces(&out)
+}
+
+fn parse_inline_word_segments(text: &str, base_ts: f64) -> Option<Vec<(f64, String)>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    let mut saw_inline_tag = false;
+    let mut current_ts: Option<f64> = None;
+    let mut current_buf = String::new();
+    let mut leading_text: Option<String> = None;
+    let mut segments: Vec<(f64, String)> = Vec::new();
+
+    while i < chars.len() {
+        if chars[i] == '<' {
+            if let Some(end) = chars[i + 1..].iter().position(|&c| c == '>') {
+                let inner: String = chars[i + 1..i + 1 + end].iter().collect();
+                if let Some(tag_ts) = parse_time_tag(&inner) {
+                    let norm = normalize_spaces(&current_buf);
+                    if !norm.is_empty() {
+                        if let Some(active_ts) = current_ts {
+                            segments.push((active_ts, norm));
+                        } else {
+                            leading_text = Some(norm);
+                        }
+                    }
+                    current_buf.clear();
+                    saw_inline_tag = true;
+                    current_ts = Some(tag_ts);
+                    i += end + 2;
+                    continue;
+                } else if !inner.is_empty()
+                    && inner
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c == ':' || c == '.')
+                {
+                    i += end + 2;
+                    continue;
+                }
+            }
+        }
+        current_buf.push(chars[i]);
+        i += 1;
+    }
+
+    if !saw_inline_tag {
+        return None;
+    }
+
+    if let Some(lead) = leading_text {
+        segments.insert(0, (base_ts, lead));
+    }
+
+    let trailing_norm = normalize_spaces(&current_buf);
+    if !trailing_norm.is_empty() {
+        if let Some(active_ts) = current_ts {
+            segments.push((active_ts, trailing_norm));
+        }
+    }
+
+    if segments.len() >= 2 {
+        Some(segments)
+    } else {
+        None
+    }
 }
 
 fn parse_time_tag(tag: &str) -> Option<f64> {
@@ -240,6 +314,7 @@ fn parse_time_tag(tag: &str) -> Option<f64> {
 pub fn parse_lrc(raw_lrc: &str) -> Vec<LyricLine> {
     let mut offset_sec = 0.0_f64;
     let mut parsed: Vec<LyricLine> = Vec::new();
+    let mut blank_timestamps: Vec<f64> = Vec::new();
 
     for raw_line in raw_lrc.lines() {
         let mut rest = raw_line.trim();
@@ -279,20 +354,61 @@ pub fn parse_lrc(raw_lrc: &str) -> Vec<LyricLine> {
 
         let cleaned_text = strip_inline_word_tags(rest);
         if cleaned_text.is_empty() {
+            for ts in timestamps {
+                blank_timestamps.push(round_adjusted_time(ts, offset_sec));
+            }
             continue;
         }
 
+        let base_ts = timestamps[0];
+        let raw_word_segments = parse_inline_word_segments(rest, base_ts);
+
         for ts in timestamps {
-            let adjusted = (ts - offset_sec).max(0.0);
+            let shift_sec = ts - base_ts;
+            let words = raw_word_segments.as_ref().map(|segs| {
+                segs.iter()
+                    .map(|(w_ts, w_text)| LyricWord {
+                        time_sec: round_adjusted_time(*w_ts + shift_sec, offset_sec),
+                        text: w_text.clone(),
+                    })
+                    .collect()
+            });
             parsed.push(LyricLine {
-                time_sec: (adjusted * 100.0).round() / 100.0,
+                time_sec: round_adjusted_time(ts, offset_sec),
+                end_time_sec: None,
                 text: cleaned_text.clone(),
+                words,
             });
         }
     }
 
     parsed.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
-    parsed.dedup_by(|a, b| (a.time_sec - b.time_sec).abs() < 0.02 && a.text == b.text);
+    parsed.dedup_by(|a, b| {
+        let is_dup = (a.time_sec - b.time_sec).abs() < 0.02 && a.text == b.text;
+        if is_dup && b.words.is_none() && a.words.is_some() {
+            b.words = a.words.take();
+        }
+        is_dup
+    });
+
+    blank_timestamps.sort_by(f64::total_cmp);
+    blank_timestamps.dedup_by(|a, b| (*a - *b).abs() < 0.005);
+
+    let vocal_times: Vec<f64> = parsed.iter().map(|l| l.time_sec).collect();
+    for (i, line) in parsed.iter_mut().enumerate() {
+        let t = line.time_sec;
+        let next_vocal = vocal_times[i + 1..].iter().copied().find(|&ts| ts > t);
+        let blank_idx = blank_timestamps.partition_point(|&ts| ts <= t);
+        let next_blank = blank_timestamps.get(blank_idx).copied();
+
+        line.end_time_sec = match (next_vocal, next_blank) {
+            (Some(v), Some(b)) => Some(v.min(b)),
+            (Some(v), None) => Some(v),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+    }
+
     parsed
 }
 
@@ -319,7 +435,9 @@ fn parse_plain_fallback(plain: &str, duration_sec: f64) -> Vec<LyricLine> {
             let frac = (idx as f64) / (count.max(1) as f64);
             LyricLine {
                 time_sec: ((frac * total) * 100.0).round() / 100.0,
+                end_time_sec: None,
                 text,
+                words: None,
             }
         })
         .collect()
@@ -670,13 +788,106 @@ mod tests {
             lines[0],
             LyricLine {
                 time_sec: 20.76,
+                end_time_sec: Some(25.81),
                 text: "Em là ai từ đâu bước đến".to_string(),
+                words: Some(vec![
+                    LyricWord {
+                        time_sec: 20.76,
+                        text: "Em".to_string(),
+                    },
+                    LyricWord {
+                        time_sec: 21.0,
+                        text: "là ai từ đâu bước đến".to_string(),
+                    },
+                ]),
             }
         );
         assert_eq!(lines[1].time_sec, 25.81);
+        assert_eq!(lines[1].end_time_sec, Some(30.55));
+        assert_eq!(lines[1].words, None);
         assert_eq!(lines[2].time_sec, 30.55);
+        assert_eq!(lines[2].end_time_sec, Some(71.5));
         assert_eq!(lines[3].time_sec, 71.5);
+        assert_eq!(lines[3].end_time_sec, None);
         assert_eq!(lines[3].text, "Ngọt ngào trong sương");
+    }
+
+    #[test]
+    fn parses_enhanced_lrc_word_timestamps_with_offset_accurately() {
+        let raw = "\
+[offset:250]
+[00:21.26] <00:21.26>Em   <00:21.50>là <00:21.85>ai <00:22.40>
+[00:24.00] <00:24.00>Single segment tag only
+[00:28.00] Dẫn <00:28.45>lối <00:29.10>yêu thương
+";
+        let lines = parse_lrc(raw);
+        assert_eq!(lines.len(), 3);
+
+        assert_eq!(lines[0].time_sec, 21.01);
+        assert_eq!(lines[0].text, "Em là ai");
+        assert_eq!(
+            lines[0].words,
+            Some(vec![
+                LyricWord {
+                    time_sec: 21.01,
+                    text: "Em".to_string(),
+                },
+                LyricWord {
+                    time_sec: 21.25,
+                    text: "là".to_string(),
+                },
+                LyricWord {
+                    time_sec: 21.6,
+                    text: "ai".to_string(),
+                },
+            ])
+        );
+
+        // Single inline tag (< 2 timed segments) falls back to line-level (words: None)
+        assert_eq!(lines[1].time_sec, 23.75);
+        assert_eq!(lines[1].text, "Single segment tag only");
+        assert_eq!(lines[1].words, None);
+
+        // Leading untagged word inherits line timestamp when followed by <mm:ss.xx> tags
+        assert_eq!(lines[2].time_sec, 27.75);
+        assert_eq!(lines[2].text, "Dẫn lối yêu thương");
+        assert_eq!(
+            lines[2].words,
+            Some(vec![
+                LyricWord {
+                    time_sec: 27.75,
+                    text: "Dẫn".to_string(),
+                },
+                LyricWord {
+                    time_sec: 28.2,
+                    text: "lối".to_string(),
+                },
+                LyricWord {
+                    time_sec: 28.85,
+                    text: "yêu thương".to_string(),
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn blank_lrc_break_lines_cap_preceding_vocal_end_time_sec() {
+        let raw = "\
+[00:20.00] Ngắm em thật lâu
+[00:28.50] Con tim anh yếu mềm
+[00:35.00]
+[00:52.00] Cầm tay anh dựa vai anh
+";
+        let lines = parse_lrc(raw);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].time_sec, 20.0);
+        assert_eq!(lines[0].end_time_sec, Some(28.5));
+
+        assert_eq!(lines[1].time_sec, 28.5);
+        assert_eq!(lines[1].end_time_sec, Some(35.0));
+
+        assert_eq!(lines[2].time_sec, 52.0);
+        assert_eq!(lines[2].end_time_sec, None);
     }
 
     #[test]
