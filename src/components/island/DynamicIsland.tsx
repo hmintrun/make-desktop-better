@@ -44,7 +44,11 @@ import type {
   WorkspaceRuntimeState,
 } from '../../lib/types';
 import { formatBytesPerSec, formatTimeMmSs, interpolateMediaPosition } from '../../lib/formatters';
-import { useExactLyricIndex, useTrackLyrics } from '../../lib/lyrics';
+import {
+  isInstrumentalInterlude,
+  useExactLyricIndex,
+  useTrackLyrics,
+} from '../../lib/lyrics';
 import { SyncedLyricsView } from '../widgets/SyncedLyricsView';
 import { resolveIslandVisibilityState } from '../../lib/layout-utils';
 import {
@@ -700,8 +704,14 @@ export const DynamicIsland = React.memo(function DynamicIsland({
     lyricsLines,
     isHidden || isTucked || expanded || !isPlaying || musicVisualMode !== 'lyrics',
   );
+  const compactPosSec = media ? interpolateMediaPosition(media, Date.now()) : 0;
+  const compactMidSongInterlude =
+    isPlaying &&
+    musicVisualMode === 'lyrics' &&
+    compactLyricIdx >= 0 &&
+    isInstrumentalInterlude(lyricsLines, compactLyricIdx, compactPosSec);
   const rawCompactLyricText =
-    isPlaying && musicVisualMode === 'lyrics' && compactLyricIdx >= 0
+    isPlaying && musicVisualMode === 'lyrics' && compactLyricIdx >= 0 && !compactMidSongInterlude
       ? lyricsLines[compactLyricIdx]?.text?.trim() ?? ''
       : '';
   const compactLyricText = rawCompactLyricText.length > 0 ? rawCompactLyricText : null;
@@ -716,17 +726,12 @@ export const DynamicIsland = React.memo(function DynamicIsland({
   const compactPillHeight = isCompactLyricsArmed && compactLyricText ? 40 : 38;
   const disableIslandMotion = Boolean(runtime?.frozen) || isEcoUltraLight;
 
-  // Clock tick for compact idle state & expanded media/lyrics interpolation
+  // Clock tick for compact idle state & expanded media seek-bar interpolation
   useEffect(() => {
-    const intervalMs =
-      expanded && activeTab === 'music' && isPlaying
-        ? showExpandedLyrics
-          ? 250
-          : 500
-        : 5000;
+    const intervalMs = expanded && activeTab === 'music' && isPlaying ? 500 : 5000;
     const id = window.setInterval(() => setNowMs(Date.now()), intervalMs);
     return () => window.clearInterval(id);
-  }, [expanded, activeTab, isPlaying, showExpandedLyrics]);
+  }, [expanded, activeTab, isPlaying]);
 
   // Notify main process when expanded state changes so edge-peek watcher stays synchronized
   useEffect(() => {
@@ -1632,6 +1637,8 @@ export const DynamicIsland = React.memo(function DynamicIsland({
 
                         {showExpandedLyrics ? (
                           <SyncedLyricsView
+                            media={media}
+                            variant="island"
                             lines={lyricsLines}
                             synced={Boolean(lyricsPayload?.synced)}
                             instrumental={Boolean(lyricsPayload?.instrumental)}
