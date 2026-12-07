@@ -32,6 +32,7 @@ import type {
   CityResult,
   DisplayInfo,
   LayoutPreset,
+  LyricLine,
   MediaState,
   PomodoroPhase,
   PomodoroState,
@@ -58,6 +59,7 @@ import {
   MarqueeTitle,
   parseAmbientRgb,
   rgba,
+  type RgbColor,
 } from '../widgets/SpotifyWidget';
 import { shortenCpuName } from '../widgets/TelemetryWidget';
 
@@ -127,12 +129,137 @@ const PHASE_LABELS: Record<PomodoroPhase, string> = {
   longBreak: 'Nghỉ dài',
 };
 
+const SHELL_SPRING = {
+  type: 'spring' as const,
+  stiffness: 380,
+  damping: 31,
+  mass: 0.82,
+};
+
+const LYRIC_MORPH_SPRING = {
+  type: 'spring' as const,
+  stiffness: 390,
+  damping: 30,
+  mass: 0.76,
+};
+
 const SPRING = {
   type: 'spring' as const,
   stiffness: 440,
   damping: 34,
   mass: 0.8,
 };
+
+export const COMPACT_LYRIC_MIN_WIDTH = 268;
+export const COMPACT_LYRIC_MAX_WIDTH = 416;
+const COMPACT_LYRIC_QUANTIZE_STEP = 12;
+const MAX_PILL_TEXT_VIEWPORT_PX = 312;
+
+/** Estimates rendered pixel width of a 12px semibold lyric phrase across Latin/Vietnamese/CJK glyphs. */
+export function estimateLyricTextWidthPx(text: string): number {
+  if (!text) return 0;
+  let px = 0;
+  for (const ch of text) {
+    if (ch === ' ' || ch === '\t') {
+      px += 3.4;
+    } else if (/[.,!?;:'"()[\]|iIl1]/.test(ch)) {
+      px += 3.8;
+    } else if (/[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef\uac00-\ud7af]/.test(ch)) {
+      px += 12.2;
+    } else if (/[MW@#%&]/.test(ch) || (ch >= 'A' && ch <= 'Z')) {
+      px += 7.8;
+    } else {
+      px += 6.7;
+    }
+  }
+  return px;
+}
+
+/**
+ * Computes an organic, 12px-quantized compact pill width between 268px and 416px
+ * adapted to the active lyric phrase length (falling back to 268px during intro/interlude).
+ */
+export function computeCompactLyricPillWidth(
+  lyricText: string | null | undefined,
+  isEcoUltraLight = false,
+): number {
+  const trimmed = lyricText?.trim() ?? '';
+  if (!trimmed) {
+    return COMPACT_LYRIC_MIN_WIDTH;
+  }
+  const chromePx = isEcoUltraLight ? 136 : 120;
+  const rawWidth = chromePx + estimateLyricTextWidthPx(trimmed);
+  const quantized =
+    Math.round(rawWidth / COMPACT_LYRIC_QUANTIZE_STEP) * COMPACT_LYRIC_QUANTIZE_STEP;
+  return Math.min(COMPACT_LYRIC_MAX_WIDTH, Math.max(COMPACT_LYRIC_MIN_WIDTH, quantized));
+}
+
+/**
+ * Computes normalized [0..1] vocal progress across the active lyric line, defensively reading
+ * optional `endTimeSec` and word-level `words` timestamps when provided by enhanced LRC parsers.
+ */
+export function computeLyricLineProgress(
+  lines: readonly LyricLine[],
+  activeIdx: number,
+  positionSec: number,
+  trackDurationSec = 0,
+): number {
+  if (activeIdx < 0 || activeIdx >= lines.length || !Number.isFinite(positionSec)) {
+    return 0;
+  }
+  const rawLine = lines[activeIdx];
+  const enhanced = rawLine as {
+    endTimeSec?: number;
+    words?: Array<{ timeSec: number; endTimeSec?: number; text: string }>;
+  };
+  const startSec = rawLine.timeSec;
+  const nextLineSec = lines[activeIdx + 1]?.timeSec;
+  const naturalCapSec = startSec + Math.max(3.5, Math.min(11, rawLine.text.length * 0.14));
+
+  let endSec: number;
+  if (typeof enhanced.endTimeSec === 'number' && enhanced.endTimeSec > startSec) {
+    endSec = enhanced.endTimeSec;
+  } else if (typeof nextLineSec === 'number' && nextLineSec > startSec) {
+    endSec = nextLineSec - startSec > 12 ? naturalCapSec : nextLineSec;
+  } else if (trackDurationSec > startSec) {
+    endSec = Math.min(trackDurationSec, naturalCapSec);
+  } else {
+    endSec = startSec + 5;
+  }
+
+  const words = enhanced.words;
+  if (Array.isArray(words) && words.length > 0) {
+    const totalChars = Math.max(
+      1,
+      words.reduce((sum, w) => sum + (w.text?.length || 1), 0),
+    );
+    let completedChars = 0;
+    for (let i = 0; i < words.length; i += 1) {
+      const w = words[i];
+      const wLen = w.text?.length || 1;
+      const wStart = w.timeSec;
+      const nextWordStart = words[i + 1]?.timeSec;
+      const wEnd =
+        typeof w.endTimeSec === 'number' && w.endTimeSec > wStart
+          ? w.endTimeSec
+          : typeof nextWordStart === 'number' && nextWordStart > wStart
+            ? nextWordStart
+            : Math.max(wStart + 0.25, endSec);
+      if (positionSec <= wStart) {
+        return Math.min(1, Math.max(0, completedChars / totalChars));
+      }
+      if (positionSec < wEnd) {
+        const frac = (positionSec - wStart) / Math.max(0.05, wEnd - wStart);
+        return Math.min(1, Math.max(0, (completedChars + frac * wLen) / totalChars));
+      }
+      completedChars += wLen;
+    }
+    return 1;
+  }
+
+  const spanSec = Math.max(0.25, endSec - startSec);
+  return Math.min(1, Math.max(0, (positionSec - startSec) / spanSec));
+}
 
 const MINI_BAR_INDICES = [1, 4, 7, 10, 13];
 
@@ -142,11 +269,13 @@ const MiniAudioBars = React.memo(function MiniAudioBars({
   subscribeAudio,
   accentColor,
   isLight,
+  frozen = false,
 }: {
   bands?: number[] | null;
   subscribeAudio?: (cb: (data: AudioSpectrumState) => void) => () => void;
   accentColor: string | null;
   isLight: boolean;
+  frozen?: boolean;
 }) {
   const rgb = useMemo(() => parseAmbientRgb(accentColor), [accentColor]);
   const barRefs = useRef<(HTMLSpanElement | null)[]>([]);
@@ -163,24 +292,28 @@ const MiniAudioBars = React.memo(function MiniAudioBars({
   }, []);
 
   useEffect(() => {
-    if (!subscribeAudio) {
+    if (!subscribeAudio || frozen) {
       applyBands(bands);
     }
-  }, [bands, subscribeAudio, applyBands]);
+  }, [bands, subscribeAudio, frozen, applyBands]);
 
   useEffect(() => {
-    if (!subscribeAudio) return;
+    if (!subscribeAudio || frozen) return;
     return subscribeAudio((data) => {
       applyBands(data.bands);
     });
-  }, [subscribeAudio, applyBands]);
+  }, [subscribeAudio, frozen, applyBands]);
 
   const barColor = isLight
     ? `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.92)`
     : `rgba(${Math.min(255, rgb.r + 70)}, ${Math.min(255, rgb.g + 70)}, ${Math.min(255, rgb.b + 70)}, 0.96)`;
 
   return (
-    <div className="flex items-end gap-[2.5px] h-3.5 px-0.5 flex-shrink-0">
+    <div
+      data-mini-audio-bars="true"
+      aria-hidden="true"
+      className="flex items-end gap-[2.5px] h-3.5 px-0.5 flex-shrink-0"
+    >
       {MINI_BAR_INDICES.map((idx, i) => (
         <span
           key={idx}
@@ -194,6 +327,282 @@ const MiniAudioBars = React.memo(function MiniAudioBars({
           }}
         />
       ))}
+    </div>
+  );
+});
+
+interface CompactIslandLyricTickerProps {
+  media: MediaState;
+  lines: readonly LyricLine[];
+  activeIdx: number;
+  lyricText: string | null;
+  lyricsArmed: boolean;
+  isPlaying: boolean;
+  disableMotion: boolean;
+  isMaxWidthPill: boolean;
+  accentRgb: RgbColor;
+  isLight: boolean;
+}
+
+/**
+ * macOS / iOS Dynamic Island compact Now Playing lyric ticker:
+ * - Optical blur-morph spring transitions between vocal phrases (disabled in Eco / frozen modes)
+ * - 60fps direct-DOM karaoke highlight sweep & overflow auto-pan with 0 React re-renders
+ * - Apple 3-dot staggered breathing wave + track title during pre-vocal intro / interlude
+ */
+const CompactIslandLyricTicker = React.memo(function CompactIslandLyricTicker({
+  media,
+  lines,
+  activeIdx,
+  lyricText,
+  lyricsArmed,
+  isPlaying,
+  disableMotion,
+  isMaxWidthPill,
+  accentRgb,
+  isLight,
+}: CompactIslandLyricTickerProps) {
+  const morphRef = useRef<HTMLDivElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const textSpanRef = useRef<HTMLSpanElement | null>(null);
+  const mediaRef = useRef(media);
+  const linesRef = useRef(lines);
+  mediaRef.current = media;
+  linesRef.current = lines;
+
+  const hasActiveVocal = Boolean(lyricsArmed && lyricText && activeIdx >= 0);
+  const isInterlude = Boolean(lyricsArmed && !lyricText);
+
+  const dotAccentColor = isLight
+    ? `rgb(${Math.max(12, accentRgb.r - 18)}, ${Math.max(18, accentRgb.g - 18)}, ${Math.max(30, accentRgb.b - 10)})`
+    : `rgb(${Math.min(255, accentRgb.r + 75)}, ${Math.min(255, accentRgb.g + 75)}, ${Math.min(255, accentRgb.b + 75)})`;
+
+  const sungColor = isLight ? '#0F172A' : '#FFFFFF';
+  const crestColor = isLight
+    ? `rgb(${Math.max(10, accentRgb.r - 35)}, ${Math.max(15, accentRgb.g - 35)}, ${Math.max(25, accentRgb.b - 25)})`
+    : `rgb(${Math.min(255, accentRgb.r + 115)}, ${Math.min(255, accentRgb.g + 115)}, ${Math.min(255, accentRgb.b + 115)})`;
+  const unsungColor = isLight ? 'rgba(15, 23, 42, 0.56)' : 'rgba(248, 250, 252, 0.60)';
+
+  useEffect(() => {
+    if (disableMotion && morphRef.current) {
+      morphRef.current.style.removeProperty('filter');
+    }
+  }, [disableMotion, activeIdx, lyricText]);
+
+  useEffect(() => {
+    const clearDirectStyles = () => {
+      const spanEl = textSpanRef.current;
+      const viewportEl = viewportRef.current;
+      if (spanEl) {
+        spanEl.style.backgroundImage = '';
+        spanEl.style.removeProperty('-webkit-background-clip');
+        spanEl.style.removeProperty('background-clip');
+        spanEl.style.removeProperty('-webkit-text-fill-color');
+        spanEl.style.textShadow = '';
+        spanEl.style.transform = '';
+      }
+      if (viewportEl) {
+        viewportEl.style.removeProperty('mask-image');
+        viewportEl.style.removeProperty('-webkit-mask-image');
+      }
+    };
+
+    if (!hasActiveVocal || !lyricText || !isPlaying || disableMotion) {
+      clearDirectStyles();
+      return;
+    }
+
+    let rafId: number | null = null;
+    let cancelled = false;
+
+    const updateFrame = () => {
+      if (cancelled) return;
+      const currentSpan = textSpanRef.current;
+      const currentViewport = viewportRef.current;
+      if (currentSpan && currentViewport) {
+        const posSec = interpolateMediaPosition(mediaRef.current, Date.now());
+        const durSec = Math.max(0, mediaRef.current?.durationSec ?? 0);
+        const progress = computeLyricLineProgress(linesRef.current, activeIdx, posSec, durSec);
+
+        // 1. Direct-DOM Karaoke Vocal Highlight Sweep
+        const pct = Math.min(100, Math.max(0, progress * 100));
+        const feather = Math.min(100, pct + 11);
+        currentSpan.style.backgroundImage = `linear-gradient(90deg, ${sungColor} 0%, ${crestColor} ${pct.toFixed(1)}%, ${unsungColor} ${feather.toFixed(1)}%, ${unsungColor} 100%)`;
+        currentSpan.style.setProperty('-webkit-background-clip', 'text');
+        currentSpan.style.backgroundClip = 'text';
+        currentSpan.style.setProperty('-webkit-text-fill-color', 'transparent');
+        currentSpan.style.textShadow = `0 0 12px rgba(${accentRgb.r}, ${accentRgb.g}, ${accentRgb.b}, ${(0.16 + 0.16 * progress).toFixed(2)})`;
+
+        // 2. Horizontal Auto-Pan inside soft edge-masked container ONLY when overflowing 416px max pill
+        let overflowPx = 0;
+        if (isMaxWidthPill) {
+          const scrollW = currentSpan.scrollWidth;
+          const clientW = currentViewport.clientWidth;
+          if (scrollW > 0 && clientW > 0) {
+            const pillEl = currentViewport.closest<HTMLElement>('[data-island-surface="true"]');
+            const pillRectW = pillEl?.getBoundingClientRect().width ?? 0;
+            const effectiveClientW =
+              pillRectW > 0 && pillRectW < 396
+                ? Math.max(clientW, MAX_PILL_TEXT_VIEWPORT_PX)
+                : clientW;
+            overflowPx = Math.max(0, Math.ceil(scrollW - effectiveClientW));
+          } else {
+            overflowPx = Math.max(
+              0,
+              Math.ceil(estimateLyricTextWidthPx(lyricText) - MAX_PILL_TEXT_VIEWPORT_PX),
+            );
+          }
+        }
+
+        if (overflowPx > 4) {
+          const panFrac = Math.min(1, Math.max(0, (progress - 0.14) / 0.74));
+          const panPx = panFrac * (overflowPx + 6);
+          const edgeMask =
+            'linear-gradient(90deg, transparent 0%, black 4%, black 94%, transparent 100%)';
+          currentViewport.style.maskImage = edgeMask;
+          currentViewport.style.setProperty('-webkit-mask-image', edgeMask);
+          currentSpan.style.transform = `translate3d(-${panPx.toFixed(2)}px, 0, 0)`;
+        } else {
+          currentViewport.style.removeProperty('mask-image');
+          currentViewport.style.removeProperty('-webkit-mask-image');
+          currentSpan.style.transform = '';
+        }
+      }
+      rafId = window.requestAnimationFrame(updateFrame);
+    };
+
+    updateFrame();
+
+    return () => {
+      cancelled = true;
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, [
+    hasActiveVocal,
+    activeIdx,
+    lyricText,
+    isPlaying,
+    disableMotion,
+    isMaxWidthPill,
+    media.positionSec,
+    media.updatedAt,
+    sungColor,
+    crestColor,
+    unsungColor,
+    accentRgb.r,
+    accentRgb.g,
+    accentRgb.b,
+  ]);
+
+  const morphKey = hasActiveVocal
+    ? `lyric-${activeIdx}-${lyricText}`
+    : `title-${media.title}`;
+
+  const renderContent = () => {
+    if (hasActiveVocal && lyricText) {
+      return (
+        <div
+          ref={viewportRef}
+          data-lyric-viewport="true"
+          className="w-full overflow-hidden"
+        >
+          <span
+            ref={textSpanRef}
+            data-compact-lyric="true"
+            title={lyricText}
+            className={`text-[12px] font-semibold tracking-tight leading-snug ${
+              disableMotion || !isPlaying ? 'block truncate' : 'inline-block whitespace-nowrap'
+            }`}
+          >
+            {lyricText}
+          </span>
+        </div>
+      );
+    }
+
+    if (isInterlude) {
+      return (
+        <div
+          className="w-full flex items-center gap-1.5 min-w-0 overflow-hidden"
+          title={media.title}
+        >
+          <span
+            data-lyrics-interlude="true"
+            aria-hidden="true"
+            className="inline-flex items-center gap-[3px] flex-shrink-0"
+          >
+            {[0, 1, 2].map((dotIdx) =>
+              disableMotion ? (
+                <span
+                  key={dotIdx}
+                  className="w-[4px] h-[4px] rounded-full"
+                  style={{ backgroundColor: dotAccentColor, opacity: 0.85 }}
+                />
+              ) : (
+                <motion.span
+                  key={dotIdx}
+                  className="w-[4px] h-[4px] rounded-full"
+                  style={{ backgroundColor: dotAccentColor }}
+                  animate={{
+                    opacity: [0.32, 1, 0.32],
+                    scale: [0.82, 1.22, 0.82],
+                    y: [0.6, -1.1, 0.6],
+                  }}
+                  transition={{
+                    duration: 1.15,
+                    repeat: Infinity,
+                    delay: dotIdx * 0.18,
+                    ease: 'easeInOut',
+                  }}
+                />
+              ),
+            )}
+          </span>
+          <span className="text-[12px] font-semibold tracking-tight truncate min-w-0 flex-1">
+            {media.title}
+          </span>
+        </div>
+      );
+    }
+
+    return (
+      <span
+        title={media.title}
+        className="block text-[12px] font-semibold tracking-tight truncate"
+      >
+        {media.title}
+      </span>
+    );
+  };
+
+  if (disableMotion) {
+    return (
+      <div className="flex-1 min-w-0 overflow-hidden text-left">
+        <div data-lyric-morph-key={morphKey} className="w-full min-w-0">
+          {renderContent()}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex-1 min-w-0 overflow-hidden text-left">
+      <AnimatePresence mode="popLayout" initial={false}>
+        <motion.div
+          ref={morphRef}
+          key={morphKey}
+          data-lyric-morph-key={morphKey}
+          initial={{ opacity: 0, y: 9, scale: 0.94, filter: 'blur(4.5px)' }}
+          animate={{ opacity: 1, y: 0, scale: 1, filter: 'blur(0px)' }}
+          exit={{ opacity: 0, y: -9, scale: 0.95, filter: 'blur(4.5px)' }}
+          transition={LYRIC_MORPH_SPRING}
+          className="w-full min-w-0"
+        >
+          {renderContent()}
+        </motion.div>
+      </AnimatePresence>
     </div>
   );
 });
@@ -291,10 +700,21 @@ export const DynamicIsland = React.memo(function DynamicIsland({
     lyricsLines,
     isHidden || isTucked || expanded || !isPlaying || musicVisualMode !== 'lyrics',
   );
-  const compactLyricText =
+  const rawCompactLyricText =
     isPlaying && musicVisualMode === 'lyrics' && compactLyricIdx >= 0
-      ? lyricsLines[compactLyricIdx]?.text ?? null
-      : null;
+      ? lyricsLines[compactLyricIdx]?.text?.trim() ?? ''
+      : '';
+  const compactLyricText = rawCompactLyricText.length > 0 ? rawCompactLyricText : null;
+  const isCompactLyricsArmed = Boolean(
+    isPlaying && musicVisualMode === 'lyrics' && hasLoadedLyrics,
+  );
+  const compactPillWidth = isCompactLyricsArmed
+    ? computeCompactLyricPillWidth(compactLyricText, isEcoUltraLight)
+    : isEcoUltraLight
+      ? 248
+      : 232;
+  const compactPillHeight = isCompactLyricsArmed && compactLyricText ? 40 : 38;
+  const disableIslandMotion = Boolean(runtime?.frozen) || isEcoUltraLight;
 
   // Clock tick for compact idle state & expanded media/lyrics interpolation
   useEffect(() => {
@@ -563,28 +983,36 @@ export const DynamicIsland = React.memo(function DynamicIsland({
     return r.width > 0 ? Math.min(1, Math.max(0, (clientX - r.left) / r.width)) : 0;
   };
 
+  const isVocalsActive = Boolean(!isHidden && !expanded && !isTucked && !pulse && compactLyricText);
+
   // Adaptive Liquid Glass Styling (no backdropFilter on transparent Electron overlay)
   const glassSurfaceStyle: React.CSSProperties = isLight
     ? {
-        background: `linear-gradient(155deg, rgba(255, 255, 255, 0.94) 0%, rgba(244, 247, 252, 0.88) 60%, ${
-          isPlaying || expanded ? rgba(accentRgb, 0.16) : 'rgba(235, 240, 248, 0.90)'
-        } 100%)`,
+        background: isVocalsActive
+          ? `radial-gradient(115% 145% at 14% 50%, ${rgba(accentRgb, 0.20)} 0%, rgba(255, 255, 255, 0) 58%), linear-gradient(155deg, rgba(255, 255, 255, 0.95) 0%, rgba(244, 247, 252, 0.90) 60%, ${rgba(accentRgb, 0.20)} 100%)`
+          : `linear-gradient(155deg, rgba(255, 255, 255, 0.94) 0%, rgba(244, 247, 252, 0.88) 60%, ${
+              isPlaying || expanded ? rgba(accentRgb, 0.16) : 'rgba(235, 240, 248, 0.90)'
+            } 100%)`,
         borderStyle: 'solid',
         borderWidth: '1px',
         borderColor: 'rgba(255, 255, 255, 0.90)',
-        boxShadow:
-          '0 10px 26px -8px rgba(15, 23, 42, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.96), inset 0 -1px 0 rgba(15, 23, 42, 0.08)',
+        boxShadow: isVocalsActive
+          ? `0 10px 26px -8px rgba(15, 23, 42, 0.22), 0 6px 20px -8px ${rgba(accentRgb, 0.26)}, inset 0 1px 0 rgba(255, 255, 255, 0.96), inset 0 -1px 0 rgba(15, 23, 42, 0.08), inset 0 0 14px ${rgba(accentRgb, 0.18)}`
+          : '0 10px 26px -8px rgba(15, 23, 42, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.96), inset 0 -1px 0 rgba(15, 23, 42, 0.08)',
         color: '#0F172A',
       }
     : {
-        background: `linear-gradient(155deg, rgba(22, 26, 36, 0.95) 0%, rgba(12, 15, 22, 0.92) 65%, ${
-          isPlaying || expanded ? rgba(accentRgb, 0.20) : 'rgba(10, 12, 18, 0.94)'
-        } 100%)`,
+        background: isVocalsActive
+          ? `radial-gradient(115% 145% at 14% 50%, ${rgba(accentRgb, 0.22)} 0%, rgba(0, 0, 0, 0) 58%), linear-gradient(155deg, rgba(22, 26, 36, 0.96) 0%, rgba(12, 15, 22, 0.93) 65%, ${rgba(accentRgb, 0.24)} 100%)`
+          : `linear-gradient(155deg, rgba(22, 26, 36, 0.95) 0%, rgba(12, 15, 22, 0.92) 65%, ${
+              isPlaying || expanded ? rgba(accentRgb, 0.20) : 'rgba(10, 12, 18, 0.94)'
+            } 100%)`,
         borderStyle: 'solid',
         borderWidth: '1px',
-        borderColor: 'rgba(255, 255, 255, 0.18)',
-        boxShadow:
-          '0 12px 28px -8px rgba(0, 0, 0, 0.54), inset 0 1px 0 rgba(255, 255, 255, 0.34), inset 0 -1px 0 rgba(255, 255, 255, 0.07)',
+        borderColor: isVocalsActive ? rgba(accentRgb, 0.34) : 'rgba(255, 255, 255, 0.18)',
+        boxShadow: isVocalsActive
+          ? `0 12px 28px -8px rgba(0, 0, 0, 0.56), 0 8px 22px -8px ${rgba(accentRgb, 0.30)}, inset 0 1px 0 rgba(255, 255, 255, 0.34), inset 0 -1px 0 rgba(255, 255, 255, 0.07), inset 0 0 16px ${rgba(accentRgb, 0.22)}`
+          : '0 12px 28px -8px rgba(0, 0, 0, 0.54), inset 0 1px 0 rgba(255, 255, 255, 0.34), inset 0 -1px 0 rgba(255, 255, 255, 0.07)',
         color: '#F8FAFC',
       };
 
@@ -623,7 +1051,7 @@ export const DynamicIsland = React.memo(function DynamicIsland({
             activeTab === 'settings'
               ? 352
               : activeTab === 'music' && showExpandedLyrics
-                ? 252
+                ? 262
                 : 244,
           y: 6,
           opacity: 1,
@@ -645,13 +1073,8 @@ export const DynamicIsland = React.memo(function DynamicIsland({
           }
         : islandMode === 'compact'
           ? {
-              width:
-                isPlaying && (compactLyricText || (musicVisualMode === 'lyrics' && hasLoadedLyrics))
-                  ? 348
-                  : isEcoUltraLight
-                    ? 248
-                    : 232,
-              height: 38,
+              width: compactPillWidth,
+              height: compactPillHeight,
               y: 6,
               opacity: 1,
               borderTopLeftRadius: 20,
@@ -748,9 +1171,12 @@ export const DynamicIsland = React.memo(function DynamicIsland({
 
       <motion.div
         data-island-surface="true"
+        data-island-mode={islandMode}
+        data-target-width={targetDims.width}
+        data-target-height={targetDims.height}
         initial={false}
         animate={targetDims}
-        transition={SPRING}
+        transition={disableIslandMotion ? { duration: 0 } : SHELL_SPRING}
         onAnimationComplete={() => {
           if (!expanded && !pointerInsideRef.current && !draggingRef.current) {
             syncInteractive(false);
@@ -852,42 +1278,44 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                 pointerEvents: 'none' as const,
                 transition: { duration: 0.11, ease: 'easeOut' },
               }}
-              className="absolute inset-x-0 top-0 h-[38px] px-3 flex items-center justify-between gap-2 cursor-pointer focus:outline-none z-10"
+              className="absolute inset-x-0 top-0 h-full px-3 flex items-center justify-between gap-2 cursor-pointer focus:outline-none z-10"
             >
               {isPlaying && media?.title ? (
                 <>
-                  <div className="w-6 h-6 rounded-full overflow-hidden flex-shrink-0 border border-white/30 shadow-sm">
-                    {media.thumbnailBase64 ? (
-                      <img
-                        src={media.thumbnailBase64}
-                        alt={media.title}
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center bg-emerald-500/40">
-                        <Music2 className="w-3 h-3" />
-                      </div>
-                    )}
+                  <div
+                    className="relative w-6 h-6 rounded-full flex-shrink-0"
+                    style={{
+                      boxShadow: !disableIslandMotion
+                        ? `0 0 0 1.5px ${rgba(accentRgb, isLight ? 0.30 : 0.42)}, 0 0 10px ${rgba(accentRgb, isLight ? 0.28 : 0.44)}`
+                        : undefined,
+                    }}
+                  >
+                    <div className="w-full h-full rounded-full overflow-hidden border border-white/30 shadow-sm">
+                      {media.thumbnailBase64 ? (
+                        <img
+                          src={media.thumbnailBase64}
+                          alt={media.title}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center bg-emerald-500/40">
+                          <Music2 className="w-3 h-3" />
+                        </div>
+                      )}
+                    </div>
                   </div>
-                  <div className="flex-1 min-w-0 overflow-hidden text-left">
-                    <AnimatePresence mode="popLayout" initial={false}>
-                      <motion.span
-                        key={compactLyricText ? `lyric-${compactLyricIdx}` : `title-${media.title}`}
-                        initial={
-                          !runtime?.frozen && !isEcoUltraLight ? { opacity: 0, y: 7 } : false
-                        }
-                        animate={{ opacity: 1, y: 0 }}
-                        exit={
-                          !runtime?.frozen && !isEcoUltraLight ? { opacity: 0, y: -7 } : undefined
-                        }
-                        transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-                        title={compactLyricText ?? media.title}
-                        className="block text-[12px] font-semibold tracking-tight truncate"
-                      >
-                        {compactLyricText ?? media.title}
-                      </motion.span>
-                    </AnimatePresence>
-                  </div>
+                  <CompactIslandLyricTicker
+                    media={media}
+                    lines={lyricsLines}
+                    activeIdx={compactLyricIdx}
+                    lyricText={compactLyricText}
+                    lyricsArmed={isCompactLyricsArmed}
+                    isPlaying={Boolean(isPlaying)}
+                    disableMotion={disableIslandMotion}
+                    isMaxWidthPill={compactPillWidth >= COMPACT_LYRIC_MAX_WIDTH}
+                    accentRgb={accentRgb}
+                    isLight={isLight}
+                  />
                   {isEcoUltraLight && (
                     <span
                       title="Chế độ Siêu nhẹ (Eco)"
@@ -896,26 +1324,13 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                       <Leaf className="w-2.5 h-2.5" />
                     </span>
                   )}
-                  {musicVisualMode === 'lyrics' && (compactLyricText || hasLoadedLyrics) ? (
-                    <span
-                      aria-hidden="true"
-                      className={`w-2 h-2 rounded-full flex-shrink-0 ${
-                        !runtime?.frozen && !isEcoUltraLight ? 'animate-pulse' : ''
-                      }`}
-                      style={{
-                        backgroundColor: isLight
-                          ? `rgb(${Math.max(12, accentRgb.r - 15)}, ${Math.max(18, accentRgb.g - 15)}, ${Math.max(30, accentRgb.b - 10)})`
-                          : `rgb(${Math.min(255, accentRgb.r + 70)}, ${Math.min(255, accentRgb.g + 70)}, ${Math.min(255, accentRgb.b + 70)})`,
-                      }}
-                    />
-                  ) : (
-                    <MiniAudioBars
-                      bands={audio && 'bands' in audio ? audio.bands : undefined}
-                      subscribeAudio={subscribeAudio}
-                      accentColor={ambientColor}
-                      isLight={isLight}
-                    />
-                  )}
+                  <MiniAudioBars
+                    bands={audio && 'bands' in audio ? audio.bands : undefined}
+                    subscribeAudio={subscribeAudio}
+                    accentColor={ambientColor}
+                    isLight={isLight}
+                    frozen={disableIslandMotion}
+                  />
                 </>
               ) : pomodoro.running ? (
                 <>
@@ -1196,12 +1611,15 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                               {media?.album ? ` · ${media.album}` : ''}
                             </p>
                           </div>
-                          <button
+                          <motion.button
                             type="button"
+                            whileHover={!disableIslandMotion ? { scale: 1.05, y: -0.5 } : undefined}
+                            whileTap={!disableIslandMotion ? { scale: 0.93 } : undefined}
+                            transition={{ type: 'spring', stiffness: 460, damping: 26, mass: 0.6 }}
                             onClick={() =>
                               setMusicVisualMode((prev) => (prev === 'lyrics' ? 'wave' : 'lyrics'))
                             }
-                            className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold cursor-pointer flex-shrink-0 transition-colors ${pillBtn}`}
+                            className={`px-2.5 py-0.5 rounded-full border text-[10px] font-semibold cursor-pointer flex-shrink-0 transition-colors ${pillBtn}`}
                             title={
                               musicVisualMode === 'lyrics'
                                 ? 'Chuyển sang sóng âm'
@@ -1209,7 +1627,7 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                             }
                           >
                             {musicVisualMode === 'lyrics' ? 'Lời nhạc' : 'Sóng âm'}
-                          </button>
+                          </motion.button>
                         </div>
 
                         {showExpandedLyrics ? (
@@ -1223,7 +1641,7 @@ export const DynamicIsland = React.memo(function DynamicIsland({
                             animate={!runtime?.frozen && !isEcoUltraLight}
                             accentColor={ambientColor}
                             theme={theme}
-                            height={40}
+                            height={50}
                             onSeek={(sec) => onMediaAction('seek', Number(sec.toFixed(2)))}
                           />
                         ) : (

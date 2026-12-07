@@ -761,21 +761,29 @@ export function IslandView() {
       };
     }
 
+    const PAD_X = 8;
+    const PAD_Y = 4;
+    const WIDTH_QUANTIZE_PX = 4;
+    const COALESCE_MS = 90;
+
+    const quantizeWidth = (w: number) =>
+      Math.max(WIDTH_QUANTIZE_PX, Math.ceil(w / WIDTH_QUANTIZE_PX) * WIDTH_QUANTIZE_PX);
+
     const measurePill = () => {
       const root = islandRootRef.current;
       const pillEl = root?.querySelector<HTMLElement>('[data-island-surface="true"]');
       const rawRect = pillEl?.getBoundingClientRect();
       if (rawRect && rawRect.width > 0 && rawRect.height > 0) {
-        const pad = 4;
-        const x = Math.max(0, Math.round(rawRect.left - pad));
-        const y = Math.max(0, Math.round(rawRect.top - pad));
-        const right = Math.round(rawRect.right + pad);
-        const bottom = Math.round(rawRect.bottom + pad);
+        const width = quantizeWidth(rawRect.width + PAD_X * 2);
+        const centerX = (rawRect.left + rawRect.right) / 2;
+        const x = Math.max(0, Math.round(centerX - width / 2));
+        const y = Math.max(0, Math.round(rawRect.top - PAD_Y));
+        const bottom = Math.round(rawRect.bottom + PAD_Y);
         reportRects([
           {
             x,
             y,
-            width: Math.max(0, right - x),
+            width,
             height: Math.max(0, bottom - y),
           },
         ]);
@@ -783,8 +791,14 @@ export function IslandView() {
       }
 
       const vw = Math.max(1, Math.round(window.innerWidth || 520));
-      const pillW = Math.round((pulseInteractive ? 344 : 248) * islandScale);
-      const pillH = Math.round((pulseInteractive ? 52 : 46) * islandScale);
+      const targetAttrW = Number(pillEl?.getAttribute('data-target-width') || 0);
+      const targetAttrH = Number(pillEl?.getAttribute('data-target-height') || 0);
+      const baseUnscaledW =
+        targetAttrW > 0 ? targetAttrW + PAD_X * 2 : pulseInteractive ? 344 : 248;
+      const baseUnscaledH =
+        targetAttrH > 0 ? targetAttrH + PAD_Y * 2 : pulseInteractive ? 52 : 46;
+      const pillW = quantizeWidth(baseUnscaledW * islandScale);
+      const pillH = Math.round(baseUnscaledH * islandScale);
       reportRects([
         {
           x: Math.max(0, Math.round((vw - pillW) / 2)),
@@ -795,12 +809,38 @@ export function IslandView() {
       ]);
     };
 
+    let coalesceTimer: number | null = null;
+    let lastMeasureAt = Date.now();
+
     measurePill();
+
+    const scheduleCoalescedMeasure = () => {
+      const now = Date.now();
+      const elapsed = now - lastMeasureAt;
+      if (elapsed >= COALESCE_MS && coalesceTimer === null) {
+        lastMeasureAt = now;
+        measurePill();
+        return;
+      }
+      if (coalesceTimer !== null) {
+        return;
+      }
+      const remaining = Math.max(16, COALESCE_MS - Math.max(0, elapsed));
+      coalesceTimer = window.setTimeout(() => {
+        coalesceTimer = null;
+        lastMeasureAt = Date.now();
+        measurePill();
+      }, remaining);
+    };
 
     const root = islandRootRef.current;
     const pillEl = root?.querySelector<HTMLElement>('[data-island-surface="true"]');
     const resizeObs =
-      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => measurePill()) : null;
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            scheduleCoalescedMeasure();
+          })
+        : null;
     if (resizeObs && pillEl) {
       resizeObs.observe(pillEl);
     }
@@ -810,6 +850,10 @@ export function IslandView() {
 
     window.addEventListener('resize', measurePill);
     return () => {
+      if (coalesceTimer !== null) {
+        window.clearTimeout(coalesceTimer);
+        coalesceTimer = null;
+      }
       resizeObs?.disconnect();
       window.removeEventListener('resize', measurePill);
     };
